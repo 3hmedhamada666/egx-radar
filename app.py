@@ -4,19 +4,20 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 import plotly.graph_objects as go
+import json
 from datetime import datetime
 
-st.set_page_config(page_title="EGX Smart Portfolio", layout="wide")
+st.set_page_config(page_title="EGX Hedge Fund Engine", layout="wide")
 
-st.title("مدير الاستثمار والمحفظة الذكي - البورصة المصرية")
-st.caption(f"توقيت الفحص المباشر: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+st.title("منصة الاستخبارات المالية وإدارة المحافظ - البورصة المصرية")
+st.caption(f"توقيت الفحص المباشر: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | التحليل المالي والفني المتقدم")
 
 if "portfolio" not in st.session_state:
     st.session_state.portfolio = []
 
-st.sidebar.header("إدارة محفظتك ورأس المال")
-cash_available = st.sidebar.number_input("الكاش المتاح (جنيه):", min_value=0, max_value=50000000, value=20000, step=1000)
-sharia_filter = st.sidebar.checkbox("أسهم متوافقة مع الشريعة فقط", value=True)
+st.sidebar.header("ادارة المحفظة والحفظ الدائم")
+cash_available = st.sidebar.number_input("الكاش المتاح (جنيه):", min_value=0, max_value=50000000, value=25000, step=1000)
+sharia_filter = st.sidebar.checkbox("فلتر الأسهم المتوافقة مع الشريعة فقط", value=True)
 
 risk_mode = st.sidebar.select_slider(
     "أسلوب التداول:",
@@ -32,7 +33,7 @@ else:
     min_liq, max_chg, min_turnover = 2.0, 8.0, 2.5
 
 st.sidebar.divider()
-st.sidebar.subheader("أضف سهما اشتريته لمحفظتك")
+st.sidebar.subheader("اضافة صفقة جديدة لمحفظتك")
 with st.sidebar.form("add_stock_form", clear_on_submit=True):
     new_sym = st.text_input("كود السهم (مثل MFPC):").upper().strip()
     new_price = st.number_input("سعر الشراء:", min_value=0.01, value=10.0, step=0.1)
@@ -42,10 +43,17 @@ with st.sidebar.form("add_stock_form", clear_on_submit=True):
         st.rerun()
 
 if st.session_state.portfolio:
-    if st.sidebar.button("مسح جميع الأسهم"):
+    port_json = json.dumps(st.session_state.portfolio, ensure_ascii=False)
+    st.sidebar.download_button("حفظ ملف محفظتي على جهازي", data=port_json, file_name="my_egx_portfolio.json", mime="application/json")
+    if st.sidebar.button("مسح المحفظة الحالية"):
         st.session_state.portfolio = []
         st.rerun()
 
+uploaded_port = st.sidebar.file_uploader("استرجاع محفظتي من ملف سابق", type=["json"])
+if uploaded_port is not None:
+    if st.sidebar.button("تأكيد تحميل المحفظة"):
+        st.session_state.portfolio = json.load(uploaded_port)
+        st.rerun()
 @st.cache_data(ttl=120)
 def fetch_live_egx():
     url = "https://" + "scanner.tradingview" + ".com/egypt/scan"
@@ -59,7 +67,9 @@ def fetch_live_egx():
         "columns": [
             "name", "description", "sector", "close", "open", "high", "low",
             "volume", "average_volume_10d_calc", "change", "RSI", "MACD.macd", "MACD.signal",
-            "EMA50", "SMA200", "ATR", "price_earnings_ttm", "dividend_yield_recent"
+            "EMA50", "SMA200", "BB.lower", "BB.upper", "ATR",
+            "price_earnings_ttm", "earnings_per_share_basic_ttm", "book_value_per_share_fq",
+            "debt_to_equity", "net_margin", "dividend_yield_recent"
         ],
         "sort": {"sortBy": "volume", "sortOrder": "desc"},
         "range": [0, 300]
@@ -69,7 +79,8 @@ def fetch_live_egx():
     cols = [
         "الرمز", "اسم_الشركة", "القطاع", "السعر", "الفتح", "الأعلى", "الأدنى",
         "حجم_التداول", "متوسط_الحجم_10أيام", "التغير_%", "RSI", "MACD", "MACD_Signal",
-        "EMA50", "SMA200", "ATR", "مكرر_الربحية", "التوزيع_%"
+        "EMA50", "SMA200", "BB_Lower", "BB_Upper", "ATR",
+        "مكرر_الربحية", "ربحية_السهم", "القيمة_الدفترية", "الديون_للملكية", "هامش_الربح_%", "التوزيع_%"
     ]
     df = pd.DataFrame(rows, columns=cols).dropna(subset=["السعر", "حجم_التداول"])
     df["القطاع"] = df["القطاع"].fillna("أخرى")
@@ -79,14 +90,20 @@ def fetch_live_egx():
     df["قوة_الإغلاق"] = ((df["السعر"] - df["الأدنى"]) / day_range).fillna(0.5)
     df["ATR_Safe"] = df["ATR"].fillna(df["السعر"] * 0.03)
     
+    eps = df["ربحية_السهم"].fillna(0)
+    bvps = df["القيمة_الدفترية"].fillna(0)
+    graham_val = np.where((eps > 0) & (bvps > 0), np.sqrt(22.5 * eps * bvps), np.nan)
+    df["القيمة_العادلة"] = np.round(graham_val, 2)
+    df["خصم_التقييم_%"] = np.round(((df["القيمة_العادلة"] - df["السعر"]) / df["السعر"]) * 100, 1)
+    
     s_liq = np.minimum(df["مضاعف_السيولة"] * 15, 40)
-    s_close = df["قوة_الإغلاق"] * 30
+    s_close = df["قوة_الإغلاق"] * 25
     s_trend = np.where(df["السعر"] > df["EMA50"].fillna(0), 20, 5)
-    s_macd = np.where(df["MACD"] > df["MACD_Signal"], 10, 0)
+    s_macd = np.where(df["MACD"] > df["MACD_Signal"], 15, 0)
     df["درجة_الثقة_%"] = (s_liq + s_close + s_trend + s_macd).round(0).astype(int)
     return df
 
-if st.button("تحديث البيانات وإصدار التقرير اليومي", type="primary"):
+if st.button("تحديث البيانات وتشغيل المحركات الذكية", type="primary"):
     st.cache_data.clear()
 try:
     market_df = fetch_live_egx()
@@ -95,11 +112,11 @@ try:
     down_stocks = len(market_df[market_df["التغير_%"] < 0])
     market_ratio = round((up_stocks / max(up_stocks + down_stocks, 1)) * 100, 1)
     if market_ratio >= 60:
-        mood_text = f"سوق صاعد وقوي ({market_ratio}% من الأسهم خضراء) - بيئة ممتازة للشراء"
+        mood_text = f"صاعد وقوي ({market_ratio}% من الأسهم خضراء) - بيئة ممتازة للشراء"
     elif market_ratio >= 40:
-        mood_text = f"سوق متذبذب ({market_ratio}% صاعد) - انتق الأسهم عالية السيولة فقط"
+        mood_text = f"متذبذب ({market_ratio}% صاعد) - انتق الأسهم عالية السيولة فقط"
     else:
-        mood_text = f"سوق هابط ({market_ratio}% فقط صاعد) - احذر وقلل حجم صفقاتك"
+        mood_text = f"هابط ({market_ratio}% فقط صاعد) - احذر وقلل حجم صفقاتك"
     st.info(f"مؤشر حرارة البورصة المصرية اليوم: {mood_text}")
 
     scan_df = market_df.copy()
@@ -172,7 +189,6 @@ try:
 
     total_portfolio_value = total_current + cash_available
     total_pnl = total_current - total_invested
-
     if not top5.empty:
         top = top5.iloc[0]
         alloc = min(cash_available, total_portfolio_value * 0.25)
@@ -196,12 +212,13 @@ try:
 
     st.divider()
 
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
         "محفظتي الشخصية",
-        "أفضل 5 فرص جديدة",
+        "أفضل 5 فرص زخم",
+        "القيمة العادلة (الأسهم الرخيصة)",
+        "اقتناص الارتداد من القاع",
         "الفحص البصري (الشارت)",
-        "خريطة القطاعات",
-        "الاستثمار طويل الأجل"
+        "خريطة القطاعات"
     ])
 
     with tab1:
@@ -213,23 +230,48 @@ try:
         if port_records:
             st.dataframe(pd.DataFrame(port_records), use_container_width=True, hide_index=True)
         else:
-            st.info("أضف أسهمك التي اشتريتها من القائمة الجانبية ليخبرك النظام متى تبيعها وعند أي سعر.")
+            st.info("أضف أسهمك من القائمة الجانبية، ولا تنس الضغط على (حفظ ملف محفظتي) للاحتفاظ بها دائما.")
 
     with tab2:
         if top5.empty:
-            st.warning("لا توجد فرصة مناسبة حاليا تحقق شرط العائد إلى المخاطرة (2:1)، والانتظار أفضل.")
+            st.warning("لا توجد فرصة زخم تحقق شرط العائد إلى المخاطرة (2:1) حاليا.")
         else:
             top5["تخصيص_رأس_المال"] = round(min(cash_available / max(len(top5), 1), total_portfolio_value * 0.20), 0)
             cols_5 = ["الرمز", "اسم_الشركة", "درجة_الثقة_%", "السعر", "الهدف_الأول", "الهدف_الثاني", "الهدف_الثالث", "وقف_الخسارة", "ربح_متوقع_%", "خسارة_محتملة_%", "العائد_للمخاطرة", "تخصيص_رأس_المال"]
             st.dataframe(top5[cols_5], use_container_width=True, hide_index=True)
-            
-        st.subheader("قائمة المراقبة المبكرة")
-        watch = scan_df[(scan_df["السيولة_مليون"] >= 3.0) & (scan_df["مضاعف_السيولة"].between(1.2, 1.5)) & (scan_df["RSI"].between(45, 60))].head(5)
-        if not watch.empty:
-            st.dataframe(watch[["الرمز", "اسم_الشركة", "القطاع", "السعر", "التغير_%", "مضاعف_السيولة", "السيولة_مليون"]].round(2), use_container_width=True, hide_index=True)
 
     with tab3:
-        chart_options = top5["الرمز"].tolist() if not top5.empty else scan_df.head(20)["الرمز"].tolist()
+        st.subheader("أسهم تتداول بأقل من قيمتها العادلة (تحليل مالي عميق)")
+        val_df = scan_df[
+            (scan_df["القيمة_العادلة"].notna()) &
+            (scan_df["خصم_التقييم_%"] >= 15.0) &
+            (scan_df["مكرر_الربحية"] > 0) &
+            (scan_df["الديون_للملكية"].fillna(0.5) < 1.5) &
+            (scan_df["السيولة_مليون"] >= 2.0)
+        ].sort_values(by="خصم_التقييم_%", ascending=False)
+        if not val_df.empty:
+            cols_v = ["الرمز", "اسم_الشركة", "القطاع", "السعر", "القيمة_العادلة", "خصم_التقييم_%", "مكرر_الربحية", "هامش_الربح_%", "الديون_للملكية", "التوزيع_%"]
+            st.dataframe(val_df[cols_v].round(2), use_container_width=True, hide_index=True)
+        else:
+            st.info("لا توجد أسهم بخصم تقييم كبير حاليا.")
+
+    with tab4:
+        st.subheader("شركات رابحة هبطت بشكل مبالغ فيه وتقترب من الارتداد")
+        rebound_df = scan_df[
+            (scan_df["RSI"] <= 38) &
+            (scan_df["السعر"] <= scan_df["BB_Lower"].fillna(scan_df["السعر"]) * 1.03) &
+            (scan_df["مكرر_الربحية"] > 0) &
+            (scan_df["السيولة_مليون"] >= 2.0)
+        ].sort_values(by="RSI", ascending=True)
+        if not rebound_df.empty:
+            rebound_df["وقف_خسارة_ارتداد"] = (rebound_df["السعر"] * 0.95).round(2)
+            rebound_df["هدف_الارتداد"] = (rebound_df["EMA50"].fillna(rebound_df["السعر"] * 1.10)).round(2)
+            st.dataframe(rebound_df[["الرمز", "اسم_الشركة", "السعر", "RSI", "وقف_خسارة_ارتداد", "هدف_الارتداد", "مكرر_الربحية", "السيولة_مليون"]].round(2), use_container_width=True, hide_index=True)
+        else:
+            st.info("لا توجد أسهم في مناطق تشبع بيعي متطرف حاليا.")
+
+    with tab5:
+        chart_options = top5["الرمز"].tolist() if not top5.empty else scan_df.head(25)["الرمز"].tolist()
         sel = st.selectbox("اختر سهما لعرض الرسم البياني:", chart_options)
         s_row = market_df[market_df["الرمز"] == sel].iloc[0]
         s_stop = round(s_row["السعر"] - (1.5 * s_row["ATR_Safe"]), 2)
@@ -248,14 +290,10 @@ try:
         else:
             st.warning("البيانات التاريخية للرسم البياني غير متوفرة لهذا الرمز.")
 
-    with tab4:
+    with tab6:
         sec_df = market_df.groupby("القطاع").agg(إجمالي_السيولة_مليون=("السيولة_مليون", "sum"), متوسط_التغير=("التغير_%", "mean"), عدد_الأسهم=("الرمز", "count")).sort_values(by="إجمالي_السيولة_مليون", ascending=False).reset_index()
         st.bar_chart(data=sec_df.set_index("القطاع")["إجمالي_السيولة_مليون"])
         st.dataframe(sec_df.round(2), use_container_width=True, hide_index=True)
-
-    with tab5:
-        invest = scan_df[(scan_df["مكرر_الربحية"] > 0) & (scan_df["مكرر_الربحية"] <= 13) & (scan_df["السعر"] > scan_df["SMA200"].fillna(0)) & (scan_df["السيولة_مليون"] >= 3.0)]
-        st.dataframe(invest[["الرمز", "اسم_الشركة", "القطاع", "السعر", "مكرر_الربحية", "التوزيع_%", "السيولة_مليون"]].fillna(0).round(2), use_container_width=True, hide_index=True)
 
 except Exception as e:
     st.error(f"حدث خطأ في جلب البيانات: {e}")
