@@ -389,7 +389,9 @@ try:
                     live_p = float(m_row.iloc[0]["السعر"])
                     chg = round(((live_p - rec["سعر_التوصية"]) / rec["سعر_التوصية"]) * 100, 2)
                     total_r += 1
-                    if live_p >= rec["الهدف"] or chg > 0:
+                    target_val = rec.get("الهدف", rec.get("الهدف_الأول", rec["سعر_التوصية"] * 1.05))
+                    if live_p >= target_val or chg > 0:
+
                         wins += 1
                         st_txt = "رابحة / حققت الهدف"
                     elif live_p <= rec["وقف_الخسارة"]:
