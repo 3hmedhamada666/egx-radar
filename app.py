@@ -22,6 +22,10 @@ try:
 except Exception:
     go = None
 try:
+    from plotly.subplots import make_subplots
+except Exception:
+    make_subplots = None
+try:
     from zoneinfo import ZoneInfo
     CAIRO = ZoneInfo("Africa/Cairo")
 except Exception:                      # tzdata مش موجودة على الخادم
@@ -379,6 +383,49 @@ def demo_hist(sym, price):
     lo = np.minimum(o, c) * (1 - np.abs(r.normal(0, .007, n)))
     return pd.DataFrame({"Open": o, "High": hi, "Low": lo, "Close": c}, index=idx)
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_full(sym):
+    """أقصى تاريخ يومي متاح (OHLCV) من Yahoo لرمز .CA. بيرجع None لو تعذر."""
+    try:
+        if yf is None: return None
+        h = _flat(yf.download(f"{sym}.CA", period="max", interval="1d", progress=False, auto_adjust=True))
+        if h.empty: return None
+        h = h.dropna(subset=["Open", "High", "Low", "Close"]).copy()
+        if "Volume" not in h: h["Volume"] = 0
+        h.index = pd.to_datetime(h.index).tz_localize(None)
+        h = h[~h.index.duplicated(keep="last")].sort_index()
+        return h[["Open", "High", "Low", "Close", "Volume"]] if not h.empty else None
+    except Exception:
+        return None
+
+def demo_full(sym, price, n=1500):
+    """تاريخ تجريبي طويل (حوالي 6 سنين) مع حجم تداول، للوضع التجريبي فقط."""
+    r = np.random.default_rng(zlib.crc32(sym.encode()) + 7)
+    idx = pd.bdate_range(end=pd.Timestamp(NOW.date()), periods=n, freq="C", weekmask="Sun Mon Tue Wed Thu")
+    n = len(idx)
+    walk = np.cumsum(r.normal(0.0004, .017, n)); c = price * np.exp(walk - walk[-1])
+    o = np.concatenate([[c[0]], c[:-1]]) * (1 + r.normal(0, .004, n))
+    hi = np.maximum(o, c) * (1 + np.abs(r.normal(0, .007, n)))
+    lo = np.minimum(o, c) * (1 - np.abs(r.normal(0, .007, n)))
+    v = r.integers(2e5, 5e6, n).astype(float)
+    return pd.DataFrame({"Open": o, "High": hi, "Low": lo, "Close": c, "Volume": v}, index=idx)
+
+def long_trend(h):
+    """الاتجاه العام طويل الأجل: صاعد / هابط / عرضي (من SMA50 و SMA200 والسعر، أو التغير الكلي لو التاريخ قصير)."""
+    c = h["Close"]; last = float(c.iloc[-1])
+    s50, s200 = h["SMA50"].iloc[-1], h["SMA200"].iloc[-1]
+    if pd.notna(s200) and pd.notna(s50):
+        prev = h["SMA200"].dropna()
+        slope = (float(prev.iloc[-1]) / float(prev.iloc[-21]) - 1) * 100 if len(prev) > 21 else 0.0
+        if last > s200 and s50 > s200 and slope > 0: return "صاعد"
+        if last < s200 and s50 < s200 and slope < 0: return "هابط"
+        return "عرضي"
+    chg = (last / float(c.iloc[0]) - 1) * 100
+    if pd.notna(s50):
+        if last > s50 and chg > 10: return "صاعد"
+        if last < s50 and chg < -10: return "هابط"
+    return "عرضي"
+
 def eval_rec(r, cp):
     """نتيجة التوصية فعليًا: دخول بفتح اليوم التالي، وقف/هدف1 بالـ High/Low خلال 10 جلسات."""
     try:
@@ -474,7 +521,8 @@ caution = mkt[(mkt.RSI > 75) | (mkt.p1m > 30) | (mkt.de > 3) | ((mkt.eps <= 0) &
 sells = mkt[((mkt.volx >= 1.5) & (mkt.cstr <= .35) & (mkt.macd < mkt.macds)) | (mkt.RSI > 78)].head(5)
 
 entry_day = next_td(NOW.date(), 1)
-t_tab, p_tab, c_tab, h_tab, n_tab = st.tabs(["التوصيات", "محفظتي", "الشارت", "سجل الأداء", "حدود النظام"])
+t_tab, p_tab, c_tab, y_tab, h_tab, n_tab = st.tabs(["التوصيات", "محفظتي", "الشارت",
+                                                    "تحليل السهم عبر السنين (TradingView Style)", "سجل الأداء", "حدود النظام"])
 
 with t_tab:
     st.subheader("أفضل 5 للشراء")
@@ -504,12 +552,21 @@ with t_tab:
     cols = {"sym": "الرمز", "price": "السعر", "volx": "مضاعف السيولة", "RSI": "RSI", "pre": "التقييم (بدون أخبار /85)"}
     with c1_:
         st.subheader("فرص لسه ماتحركتش (تجميع محتمل)")
-        st.dataframe(early[list(cols)].rename(columns=cols).round(1), hide_index=True) if not early.empty else st.write("لا يوجد")
+        if not early.empty:
+            st.dataframe(early[list(cols)].rename(columns=cols).round(1), hide_index=True)
+        else:
+            st.write("لا يوجد")
         st.subheader("احذر منها")
-        st.dataframe(caution[list(cols)].rename(columns=cols).round(1), hide_index=True) if not caution.empty else st.write("لا يوجد")
+        if not caution.empty:
+            st.dataframe(caution[list(cols)].rename(columns=cols).round(1), hide_index=True)
+        else:
+            st.write("لا يوجد")
     with c2_:
         st.subheader("إشارات بيع / تصريف")
-        st.dataframe(sells[list(cols)].rename(columns=cols).round(1), hide_index=True) if not sells.empty else st.write("لا يوجد")
+        if not sells.empty:
+            st.dataframe(sells[list(cols)].rename(columns=cols).round(1), hide_index=True)
+        else:
+            st.write("لا يوجد")
         st.subheader("النصايح الذهبية اليوم")
         tips = [f"أقصى خسارة في الصفقة الواحدة: {cash*risk_pct/100*size_mult:,.0f} ج. لو وصل الوقف اخرج بدون تردد.",
                 "لا تدخل لو السهم فتح بفجوة أعلى من سعر الإشارة، ولا تطارد سهم طلع كتير.",
@@ -519,6 +576,42 @@ with t_tab:
         if size_mult < 1: tips.append("السوق ضعيف: الأحجام متخفضة للنص. الصبر أحسن.")
         if f.empty: tips.insert(0, "مفيش فرصة نظيفة اليوم: الكاش مركز.")
         for t in tips: st.write("• " + t)
+
+    # ------------- بناء خطة واستراتيجية الاستثمار اليومية -------------
+    st.markdown("---")
+    st.subheader("بناء خطة واستراتيجية الاستثمار اليومية")
+    st.caption(f"مبنية على الكاش الحر ({free_cash:,.0f} ج) وأسلوب التداول المختار ({mode}) وأفضل 3 أسهم اليوم.")
+    if f.empty:
+        st.info("لا توجد فرصة تستوفي الشروط اليوم، فلا توجد خطة شراء. الأفضل الاحتفاظ بالكاش والانتظار.")
+    else:
+        plan = f[f.qty > 0].head(3)
+        if plan.empty:
+            st.warning("الكاش الحر أو حدود المخاطرة لا تسمح بشراء سهم واحد من التوصيات الحالية. زد رأس المال أو قلل الأسهم المفتوحة.")
+        else:
+            plan_cash_left = free_cash - float((plan.qty * plan.price * (1 + cost_pct / 100)).sum())
+            for k_, (_, p_) in enumerate(plan.iterrows(), 1):
+                q_p = int(p_.qty); amt = q_p * float(p_.price); half = q_p // 2; rest = q_p - half
+                with st.container(border=True):
+                    st.markdown(f"### الخطة {k_}: {p_.sym} - {p_['name']}")
+                    st.markdown(f"**اليوم يمكنك استثمار مبلغ ({amt:,.0f} جنيه) لشراء ({q_p} سهم) في شركة ({p_['name']})**")
+                    st.markdown("**خطة التنفيذ خطوة بخطوة:**")
+                    st.write(f"1) الشراء: ادخل بفتح جلسة {entry_day:%d-%m} بسعر قريب من {p_.price:.2f} جنيه، "
+                             f"ولا تشتري لو فتح السهم أعلى من {p_.price*1.02:.2f} جنيه.")
+                    st.write(f"2) وقف الخسارة المبدئي: {p_.stop} جنيه. لو كسره السهم اخرج من كامل الكمية بدون تردد "
+                             f"(أقصى خسارة متوقعة {p_.max_loss:,.0f} جنيه شاملة التكاليف).")
+                    if half >= 1:
+                        gain1 = half * (float(p_.t1) - float(p_.price))
+                        st.write(f"3) الهدف الأول {p_.t1} جنيه: بع نصف الكمية ({half} سهم) لتأمين ربح تقريبي {gain1:,.0f} جنيه قبل التكاليف.")
+                        st.write(f"4) بعد تحقق الهدف الأول: ارفع وقف الخسارة إلى سعر الدخول ({p_.price:.2f} جنيه) "
+                                 f"لحماية رأس المال، فلا تتحول الصفقة الرابحة إلى خسارة.")
+                        st.write(f"5) الهدف الثاني {p_.t2} جنيه: بع الباقي ({rest} سهم). لو رجع السعر إلى وقفك المرفوع قبل الهدف الثاني اخرج بالباقي بدون خسارة تقريبًا.")
+                    else:
+                        st.write(f"3) الكمية سهم واحد فلا يمكن تقسيمها: بعه كله عند الهدف الأول {p_.t1} جنيه، "
+                                 f"أو عند الهدف الثاني {p_.t2} جنيه لو تريد المخاطرة بأرباح أكبر.")
+                    st.caption(f"أقرب بيع عادي (T+2): {next_td(entry_day, 2):%d-%m} | التقييم {p_.total:.0f}/100")
+            st.caption(f"إجمالي الاستثمار في الخطط أعلاه: {float((plan.qty * plan.price).sum()):,.0f} ج | "
+                       f"الكاش الحر المتبقي بعد تنفيذها: {max(plan_cash_left, 0):,.0f} ج")
+            st.caption("الخطة استرشادية مبنية على قواعد النظام (ATR والسيولة) وليست نصيحة مالية. القرار والتنفيذ ليك.")
 
 with p_tab:
     m1, m2, m3 = st.columns(3)
@@ -609,6 +702,94 @@ with c_tab:
                 if sel in set(f.sym): st.caption("هذا السهم ضمن توصيات اليوم، والمستويات هي نفسها اللي في تاب التوصيات.")
                 elif lv: st.caption("المستويات استرشادية بنفس قواعد النظام (ATR) وليست توصية شراء لهذا السهم.")
                 else: st.caption("لا توجد بيانات سوق حالية لحساب مستويات الدخول والأهداف لهذا السهم.")
+
+with y_tab:
+    if go is None or make_subplots is None:
+        st.warning("مكتبة plotly غير مثبتة. أضف plotly في requirements.txt ثم أعد التشغيل.")
+    else:
+        y_held = [x["sym"] for x in st.session_state.port]
+        y_opts = list(dict.fromkeys(list(f.sym) + y_held + sorted(mkt_all.sym.dropna().astype(str).unique())))
+        y_nm = dict(zip(mkt_all.sym, mkt_all["name"]))
+        ya, yb, yc = st.columns([3, 2, 2])
+        y_sel = ya.selectbox("اختر السهم", y_opts, key="y_sel",
+                             format_func=lambda s: f"{s} - {y_nm.get(s, '')}" if y_nm.get(s) else s)
+        y_tf = yb.selectbox("الإطار الزمني", ["سنة", "3 سنوات", "5 سنوات", "أقصى مدة متاحة (max)"], key="y_tf")
+        y_kind = yc.radio("نوع الشارت", ["شموع يابانية", "خط السعر"], horizontal=True, key="y_kind")
+        if y_sel:
+            y_row = mkt_all[mkt_all.sym == y_sel]
+            if demo and not y_row.empty:
+                yh = demo_full(y_sel, float(y_row.iloc[0].price))
+            else:
+                with st.spinner("جاري تحميل التاريخ الكامل..."):
+                    yh = fetch_full(y_sel)
+            if yh is None or yh.empty:
+                st.warning("تعذر تحميل البيانات التاريخية لهذا السهم من Yahoo (ممكن الرمز مختلف أو الخدمة مشغولة). جرب لاحقًا.")
+            else:
+                yh = yh.copy()
+                yh["SMA50"] = yh["Close"].rolling(50).mean()
+                yh["SMA200"] = yh["Close"].rolling(200).mean()     # بتتحسب على التاريخ الكامل قبل القص
+                n_years = {"سنة": 1, "3 سنوات": 3, "5 سنوات": 5}.get(y_tf)
+                if n_years:
+                    yv = yh[yh.index >= yh.index[-1] - pd.DateOffset(years=n_years)]
+                else:
+                    yv = yh
+                if len(yv) < 2:
+                    st.warning("البيانات المتاحة قليلة جدًا لهذا الإطار الزمني.")
+                else:
+                    fig_y = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.03,
+                                          row_heights=[0.75, 0.25])
+                    if y_kind == "شموع يابانية":
+                        fig_y.add_trace(go.Candlestick(x=yv.index, open=yv.Open, high=yv.High, low=yv.Low, close=yv.Close,
+                                                       increasing_line_color="#2ca02c", decreasing_line_color="#d62728",
+                                                       name="السعر"), row=1, col=1)
+                    else:
+                        fig_y.add_trace(go.Scatter(x=yv.index, y=yv.Close, mode="lines", line=dict(color="#1f77b4", width=2),
+                                                   name="سعر الإغلاق"), row=1, col=1)
+                    fig_y.add_trace(go.Scatter(x=yv.index, y=yv.SMA50, mode="lines", line=dict(color="#ff7f0e", width=1.5),
+                                               name="SMA 50"), row=1, col=1)
+                    fig_y.add_trace(go.Scatter(x=yv.index, y=yv.SMA200, mode="lines", line=dict(color="#9467bd", width=1.5),
+                                               name="SMA 200"), row=1, col=1)
+                    vcol = np.where(yv.Close >= yv.Open, "#2ca02c", "#d62728")
+                    fig_y.add_trace(go.Bar(x=yv.index, y=yv.Volume, marker_color=vcol, name="حجم التداول", opacity=.7),
+                                    row=2, col=1)
+                    fig_y.update_xaxes(rangebreaks=[dict(bounds=["fri", "sun"])])      # إخفاء الجمعة والسبت
+                    fig_y.update_layout(height=640, xaxis_rangeslider_visible=False, xaxis2_rangeslider_visible=False,
+                                        hovermode="x unified", legend=dict(orientation="h", y=1.04, x=0),
+                                        margin=dict(l=10, r=10, t=30, b=10))
+                    fig_y.update_yaxes(title_text="السعر (ج)", row=1, col=1)
+                    fig_y.update_yaxes(title_text="الحجم", row=2, col=1)
+                    st.plotly_chart(fig_y, use_container_width=True)
+                    if demo: st.caption("شارت تجريبي مولّد عشوائيًا (وضع تجريبي).")
+                    if len(yh) < 200: st.caption("التاريخ المتاح أقل من 200 جلسة: متوسط SMA 200 غير متاح لهذا السهم.")
+
+                    # ---------- ملخص تاريخ السهم بالأرقام ----------
+                    hi_px, hi_dt = float(yv.High.max()), yv.High.idxmax()
+                    lo_px, lo_dt = float(yv.Low.min()), yv.Low.idxmin()
+                    p_first, p_last = float(yv.Close.iloc[0]), float(yv.Close.iloc[-1])
+                    tot_chg = (p_last / p_first - 1) * 100
+                    below_top = (p_last / hi_px - 1) * 100
+                    above_bot = (p_last / lo_px - 1) * 100
+                    trend = long_trend(yh)
+                    st.subheader("ملخص تاريخ السهم بالأرقام")
+                    st.caption(f"{y_sel} | الفترة: {yv.index[0]:%Y-%m-%d} إلى {yv.index[-1]:%Y-%m-%d} ({len(yv)} جلسة) | الإطار: {y_tf}")
+                    s1, s2, s3 = st.columns(3)
+                    s1.metric("أعلى سعر وصل له", f"{hi_px:,.2f} ج", f"بتاريخ {hi_dt:%Y-%m-%d}", delta_color="off")
+                    s2.metric("أقل سعر وصل له", f"{lo_px:,.2f} ج", f"بتاريخ {lo_dt:%Y-%m-%d}", delta_color="off")
+                    s3.metric("نسبة التغير الإجمالية", f"{tot_chg:+.1f}%", f"من {p_first:,.2f} إلى {p_last:,.2f} ج")
+                    s4, s5, s6 = st.columns(3)
+                    s4.metric("آخر سعر إغلاق", f"{p_last:,.2f} ج")
+                    s5.metric("البعد عن القمة", f"{below_top:.1f}%")
+                    s6.metric("البعد عن القاع", f"+{above_bot:.1f}%")
+                    msg = {"صاعد": "الاتجاه العام طويل الأجل: صاعد (السعر فوق SMA 200 وSMA 50 فوق SMA 200 والمتوسط الطويل في صعود).",
+                           "هابط": "الاتجاه العام طويل الأجل: هابط (السعر تحت SMA 200 وSMA 50 تحت SMA 200 والمتوسط الطويل في هبوط).",
+                           "عرضي": "الاتجاه العام طويل الأجل: عرضي (لا توجد إشارة واضحة من المتوسطات المتحركة)."}[trend]
+                    if trend == "صاعد":
+                        st.success(msg)
+                    elif trend == "هابط":
+                        st.error(msg)
+                    else:
+                        st.info(msg)
+                    st.caption("تحليل تاريخي استرشادي من بيانات Yahoo المجانية (معدّلة للتوزيعات والتجزئة) وليس توصية شراء أو بيع.")
 
 with h_tab:
     st.write(f"عدد التوصيات المسجلة: {len(st.session_state.recs)}")
