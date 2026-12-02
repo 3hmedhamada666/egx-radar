@@ -184,6 +184,16 @@ def port_cost():
         except Exception: pass
     return t
 
+def add_to_port(sym, qty, price):
+    """إضافة سهم للمحفظة بنفس منطق نموذج الإضافة اليدوي (متوسط التكلفة لو السهم موجود) + حفظ."""
+    ex = next((x for x in st.session_state.port if x["sym"] == sym), None)
+    if ex:
+        tot = ex["qty"] + int(qty); ex["avg"] = round((ex["avg"] * ex["qty"] + price * int(qty)) / tot, 4)
+        ex["qty"] = tot; ex["date"] = str(NOW.date())
+    else:
+        st.session_state.port.append(dict(sym=sym, qty=int(qty), avg=float(price), date=str(NOW.date())))
+    return persist("port")
+
 def next_td(d, n):
     """بعد n يوم تداول (الجمعة والسبت إجازة). الإجازات الرسمية غير محسوبة."""
     while n > 0:
@@ -349,6 +359,30 @@ def news(company):
         return ("إيجابي" if s > 0 else "سلبي" if s < 0 else "محايد"), f.entries[0].title[:70]
     except Exception:
         return "غير معروف", ""
+
+COUPON_PHRASES = tuple(_norm(x) for x in (
+    "نهاية حق كوبون", "نهاية حق الكوبون", "آخر يوم لاستحقاق", "آخر يوم لحق", "حق الكوبون",
+    "استحقاق الكوبون", "أحقية الكوبون", "ex-dividend", "ex dividend"))
+
+@st.cache_data(ttl=900, show_spinner=False)
+def coupon_alert(company):
+    """هل في أخبار آخر يومين نهاية حق كوبون؟ بترجع (True/False/None لو تعذر الفحص، عنوان الخبر)."""
+    try:
+        if feedparser is None: return None, ""
+        q = urllib.parse.quote(f"{str(company).split('-')[0].strip()} كوبون البورصة المصرية")
+        fd = feedparser.parse(f"https://news.google.com/rss/search?q={q}&hl=ar&gl=EG&ceid=EG:ar")
+        for e in fd.entries[:10]:
+            pp = getattr(e, "published_parsed", None)
+            if not pp: continue
+            d = datetime(*pp[:6], tzinfo=timezone.utc).astimezone(CAIRO).date()
+            if (NOW.date() - d).days > 2: continue
+            t = _norm(e.title)
+            if any(k in t for k in COUPON_PHRASES) or (
+                    any(w in t for w in ("كوبون", "توزيع")) and any(w in t for w in ("استحقاق", "احقيه", "اخر يوم", "نهايه"))):
+                return True, e.title[:90]
+        return False, ""
+    except Exception:
+        return None, ""
 
 @st.cache_data(ttl=600)
 def index_trend():
@@ -521,6 +555,97 @@ caution = mkt[(mkt.RSI > 75) | (mkt.p1m > 30) | (mkt.de > 3) | ((mkt.eps <= 0) &
 sells = mkt[((mkt.volx >= 1.5) & (mkt.cstr <= .35) & (mkt.macd < mkt.macds)) | (mkt.RSI > 78)].head(5)
 
 entry_day = next_td(NOW.date(), 1)
+
+# ---------------- رسالة المستشار المالي (فوق التبويبات) ----------------
+adv_sells, adv_holds, adv_miss = [], [], []
+for _it in st.session_state.port:                     # نفس معادلات تاب المحفظة بالظبط
+    _m = mkt_all[mkt_all.sym == _it["sym"]]
+    if _m.empty: adv_miss.append(_it["sym"]); continue
+    _r = _m.iloc[0]; _px, _avg, _q = float(_r.price), float(_it["avg"]), int(_it["qty"])
+    _stop = round(_avg - 1.5 * _r.atr, 2); _tgt = round(_avg + 2.5 * _r.atr, 2)
+    _net = _px * _q * (1 - cost_pct / 100) - _avg * _q * (1 + cost_pct / 100)
+    _info = dict(sym=_it["sym"], px=_px, stop=_stop, tgt=_tgt, net=_net, elig=next_td(safe_date(_it["date"]), 2),
+                 prog=((_px - _avg) / (_tgt - _avg) * 100) if _tgt > _avg else 0.0)
+    if _px <= _stop: _info["why"] = "stop"; adv_sells.append(_info)
+    elif _px >= _tgt or _r.RSI >= 73: _info["why"] = "target" if _px >= _tgt else "hot"; adv_sells.append(_info)
+    else: adv_holds.append(_info)
+
+adv_pick, adv_skipped, adv_unchecked, adv_q = None, [], False, 0
+if not f.empty:
+    _held_syms = {x["sym"] for x in st.session_state.port}
+    for _, _cand in f.iterrows():                      # f مرتبة بالتقييم الكلي من الأعلى
+        if _cand.sym in _held_syms: continue
+        _qr = (cash * risk_pct / 100 * size_mult) / _cand.lps if _cand.lps > 0 else 0.0
+        _qc = max(cash * .2 - held_cost.get(_cand.sym, 0.0), 0.0) / _cand.price
+        _qk = free_cash / (_cand.price * (1 + cost_pct / 100))
+        _qq = int(max(min(_qr, _qc, _qk), 0))
+        if _qq < 1: continue
+        _flag, _hl = coupon_alert(_cand["name"])
+        if _flag: adv_skipped.append((_cand.sym, _cand["name"])); continue
+        if _flag is None: adv_unchecked = True
+        adv_pick, adv_q = _cand, _qq
+        break
+
+with st.container(border=True):
+    st.subheader("🎙️ رسالة مستشارك المالي لك الآن")
+    _flash = st.session_state.pop("adv_msg", None)
+    if _flash:
+        st.success(_flash)
+
+    st.markdown("**أولاً: بخصوص الأسهم التي تملكها حالياً**")
+    if not st.session_state.port:
+        st.write("ليس عندك أسهم مفتوحة حالياً، فلا يوجد ما تبيعه الآن.")
+    elif adv_sells:
+        for _s in adv_sells:
+            if _s["why"] == "stop":
+                _why = f"السعر نزل وكسر خط الأمان ({_s['stop']} جنيه)، والأفضل تخرج بخسارة صغيرة قبل ما تكبر"
+            elif _s["why"] == "target":
+                _why = f"السهم وصل للهدف ({_s['tgt']} جنيه)، والأفضل تأمّن مكسبك ولا تطمع"
+            else:
+                _why = "السهم ارتفع كتير وبقى متشبع شراء وممكن يتراجع، والأفضل تأمّن مكسبك"
+            _t2 = (f" (أقرب بيع عادي T+2 يوم {_s['elig']:%d-%m}، ولو شركتك لا توفر بيع أسرع استنى لهذا اليوم)"
+                   if _s["elig"] > NOW.date() else "")
+            st.error(f"تحرك فوراً: بع سهم ({_s['sym']}) الآن عند سعر ({_s['px']:.2f}) جنيه لأن {_why}. "
+                     f"النتيجة الصافية تقريباً {_s['net']:+,.0f} جنيه.{_t2}")
+        if adv_holds: st.caption("باقي أسهمك آمنة حالياً: احتفظ بها.")
+    elif adv_holds:
+        _best = max(adv_holds, key=lambda z: z["prog"])
+        if _best["prog"] > 0:
+            st.success(f"اطمئن: احتفظ بأسهمك الحالية، أقواها سهم ({_best['sym']}) وفي طريقه للهدف "
+                       f"({_best['tgt']} جنيه)، قطع حوالي {_best['prog']:.0f}% من الطريق.")
+        else:
+            st.success(f"اطمئن: احتفظ بأسهمك الحالية، كلها فوق خط الأمان. أقواها سهم ({_best['sym']}) وهدفه ({_best['tgt']} جنيه).")
+    else:
+        st.info("لا توجد بيانات سوق حالية لأسهم محفظتك، راجعها من تاب المحفظة.")
+    if adv_miss: st.caption("أسهم بدون بيانات سوق الآن: " + "، ".join(adv_miss))
+
+    st.markdown("**ثانياً: أفضل فرصة شراء جديدة لك الآن**")
+    if adv_pick is None:
+        if f.empty:
+            st.info("لا توجد فرصة تستوفي شروط الأمان اليوم. نصيحتي: احتفظ بالكاش وانتظر، الصبر أحسن من صفقة ضعيفة.")
+        else:
+            st.info("لا توجد فرصة مناسبة لك الآن: إما الكاش الحر لا يكفي، أو الأسهم المرشحة عندك بالفعل، أو عليها كوبون قريب.")
+    else:
+        _ca, _cb = st.columns([3, 1])
+        with _ca:
+            st.success(f"أنصحك بشراء {adv_q} سهم من شركة ({adv_pick['name']} - {adv_pick.sym}) بسعر لا يزيد عن "
+                       f"({adv_pick.price * 1.02:.2f}) جنيه. هدفك الأول للبيع هو ({adv_pick.t1}) جنيه، "
+                       f"وخط الأمان (وقف الخسارة) هو ({adv_pick.stop}) جنيه.")
+            st.caption(f"اخترته لأنه الأعلى تقييماً ({adv_pick.total:.0f}/100) بين الفرص الآمنة. التكلفة التقريبية "
+                       f"{adv_q * adv_pick.price:,.0f} ج، وأقصى خسارة متوقعة {adv_q * adv_pick.lps:,.0f} ج شاملة التكاليف.")
+        with _cb:
+            st.markdown("**ثالثاً: تنفيذ فوري**")
+            if st.button("اشتريت السهم ده ✅", key=f"adv_buy_{adv_pick.sym}", type="primary"):
+                _pm = add_to_port(adv_pick.sym, adv_q, float(adv_pick.price))
+                st.session_state.adv_msg = (f"تمت إضافة {adv_q} سهم من {adv_pick.sym} إلى محفظتك بسعر دخول "
+                                            f"{float(adv_pick.price):.2f} جنيه. " + (_pm or ""))
+                st.rerun()
+            st.caption("يضيف السهم لمحفظتك بالكمية وسعر الدخول المقترحين.")
+    for _sy, _nm in adv_skipped:
+        st.caption(f"تم استبعاد {_sy} ({_nm}) لأن في أخباره آخر يومين نهاية حق كوبون، وممكن يهبط السعر عند الفتح.")
+    if adv_pick is not None and adv_unchecked:
+        st.caption("تعذر فحص أخبار الكوبون (مكتبة feedparser غير متاحة)، راجع إفصاحات الشركة قبل الشراء.")
+    st.caption("رأي استرشادي مبني على قواعد النظام وليس نصيحة مالية. القرار والتنفيذ ليك.")
 t_tab, p_tab, c_tab, y_tab, h_tab, n_tab = st.tabs(["التوصيات", "محفظتي", "الشارت",
                                                     "تحليل السهم عبر السنين (TradingView Style)", "سجل الأداء", "حدود النظام"])
 
@@ -534,10 +659,27 @@ with t_tab:
             with st.container(border=True):
                 st.markdown(f"**{r.sym}** - {r['name']} | التقييم **{r.total:.0f}/100**")
                 st.write(f"مالي {r.s_fin:.0f}/30 | فني {r.s_tech:.0f}/25 | سيولة {r.s_liq:.0f}/20 | أخبار {r.s_news:.0f}/15 | مخاطر {r.s_risk:.0f}/10")
-                st.write(f"سعر الإشارة {r.price:.2f} (الدخول الفعلي بفتح {entry_day:%d-%m}، لا تدخل لو فتح أعلى من {r.price*1.02:.2f}) | "
-                         f"الوقف {r.stop} | هدف1 {r.t1} | هدف2 {r.t2} | عائد/مخاطرة صافي {r.rr}")
-                st.write(f"الكمية الآمنة {r.qty} سهم بتكلفة {r.cost:,.0f} ج | أقصى خسارة متوقعة {r.max_loss:,.0f} ج "
-                         f"(شاملة التكاليف) | أقرب بيع عادي (T+2): {next_td(entry_day, 2):%d-%m}")
+                k1, k2, k3, k4 = st.columns(4)
+                with k1:
+                    st.markdown("**💰 سعر الشراء والحد الأقصى**")
+                    st.write(f"سعر الإشارة: {r.price:.2f} ج")
+                    st.write(f"الحد الأقصى للدخول: {r.price*1.02:.2f} ج")
+                    st.caption(f"الدخول الفعلي بفتح {entry_day:%d-%m}، لا تدخل لو فتح أعلى من هذا الحد.")
+                with k2:
+                    st.markdown("**📦 الكمية الآمنة والتكلفة**")
+                    st.write(f"الكمية: {r.qty} سهم")
+                    st.write(f"التكلفة: {r.cost:,.0f} ج")
+                with k3:
+                    st.markdown("**🎯 الهدف الأول والثاني (المكسب)**")
+                    st.write(f"الهدف الأول: {r.t1} ج (+{(r.t1 / r.price - 1) * 100:.1f}%)")
+                    st.write(f"الهدف الثاني: {r.t2} ج (+{(r.t2 / r.price - 1) * 100:.1f}%)")
+                    st.caption(f"عائد/مخاطرة صافي {r.rr}")
+                with k4:
+                    st.markdown("**🛡️ وقف الخسارة (خط الأمان)**")
+                    st.write(f"الوقف: {r.stop} ج")
+                    st.write(f"أقصى خسارة متوقعة: {r.max_loss:,.0f} ج")
+                    st.caption("شاملة التكاليف")
+                st.caption(f"أقرب بيع عادي (T+2): {next_td(entry_day, 2):%d-%m}")
                 if r.note: st.caption(f"تنبيه الحجم: {r.note}")
                 st.caption(f"خبر: {r.news} {('- ' + r.headline) if r.headline else ''}")
         st.caption(f"الكاش الحر المتبقي لو نفّذت الكميات المقترحة: {free_after:,.0f} ج")
