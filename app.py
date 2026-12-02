@@ -13,10 +13,25 @@ from datetime import datetime
 st.set_page_config(page_title="EGX AI Master Advisor", layout="wide")
 
 st.title("المستشار الاستثماري الذكي المتكامل - البورصة المصرية (EGX)")
-st.caption(f"توقيت الفحص المباشر: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | بيانات السوق المباشرة + اختبار تاريخي + إنذار مبكر")
+st.caption(f"توقيت الفحص: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | المصدر: EGX عبر TradingView (البيانات المجانية متأخرة 15 دقيقة أثناء الجلسة)")
 
+PORT_FILE = "portfolio_data.json"
 if "portfolio" not in st.session_state:
-    st.session_state.portfolio = []
+    if os.path.exists(PORT_FILE):
+        try:
+            with open(PORT_FILE, "r", encoding="utf-8") as f:
+                st.session_state.portfolio = json.load(f)
+        except Exception:
+            st.session_state.portfolio = []
+    else:
+        st.session_state.portfolio = []
+
+def save_port_to_disk():
+    try:
+        with open(PORT_FILE, "w", encoding="utf-8") as f:
+            json.dump(st.session_state.portfolio, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
 
 RECS_FILE = "recommendations_history.json"
 if "recs_history" not in st.session_state:
@@ -68,6 +83,7 @@ with st.sidebar.form("add_stock_form", clear_on_submit=True):
             "الرمز": new_sym, "سعر_الشراء": new_price, "الكمية": new_qty,
             "الهدف_المخصص": custom_target, "الوقف_المخصص": custom_stop
         })
+        save_port_to_disk()
         st.rerun()
 
 if st.session_state.portfolio:
@@ -138,7 +154,7 @@ def fetch_live_egx():
         "filter": [
             {"left": "exchange", "operation": "equal", "right": "EGX"},
             {"left": "is_primary", "operation": "equal", "right": True},
-            {"left": "volume", "operation": "greater", "right": 1000}
+            {"left": "volume", "operation": "greater", "right": 10000}
         ],
         "options": {"lang": "ar"},
         "columns": [
