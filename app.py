@@ -10,12 +10,11 @@ import json
 import os
 from datetime import datetime
 
-st.set_page_config(page_title="EGX AI Investment Advisor", layout="wide")
+st.set_page_config(page_title="EGX AI Master Advisor", layout="wide")
 
-st.title("المستشار الاستثماري الذكي وإدارة المحافظ - البورصة المصرية")
-st.caption(f"توقيت الفحص المباشر: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | بيانات حية وتحليل مالي وفني وإخباري")
+st.title("المستشار الاستثماري الذكي المتكامل - البورصة المصرية (EGX)")
+st.caption(f"توقيت الفحص المباشر: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | بيانات السوق المباشرة + اختبار تاريخي + إنذار مبكر")
 
-# تهيئة ذاكرة المحفظة وسجل التوصيات
 if "portfolio" not in st.session_state:
     st.session_state.portfolio = []
 
@@ -37,9 +36,10 @@ def save_recs_to_disk():
     except Exception:
         pass
 
-# القائمة الجانبية (إدارة المحفظة والحفظ الدائم)
-st.sidebar.header("ادارة المحفظة والحفظ الدائم")
-cash_available = st.sidebar.number_input("الكاش المتاح (جنيه):", min_value=0, max_value=50000000, value=25000, step=1000)
+# القائمة الجانبية: إدارة المخاطر والمحفظة
+st.sidebar.header("ادارة المخاطر والمحفظة")
+cash_available = st.sidebar.number_input("إجمالي رأس المال / الكاش (جنيه):", min_value=1000, max_value=50000000, value=30000, step=1000)
+max_risk_pct = st.sidebar.slider("أقصى مخاطرة مسموحة للصفقة (%):", 1.0, 5.0, 2.0, 0.5)
 sharia_filter = st.sidebar.checkbox("فلتر الأسهم المتوافقة مع الشريعة فقط", value=True)
 
 risk_mode = st.sidebar.select_slider(
@@ -56,7 +56,7 @@ else:
     min_liq, max_chg, min_turnover = 2.0, 8.0, 2.5
 
 st.sidebar.divider()
-st.sidebar.subheader("اضافة صفقة جديدة لمحفظتك")
+st.sidebar.subheader("اضافة صفقة لمحفظتك")
 with st.sidebar.form("add_stock_form", clear_on_submit=True):
     new_sym = st.text_input("كود السهم (مثل MFPC):").upper().strip()
     new_price = st.number_input("سعر الشراء:", min_value=0.01, value=10.0, step=0.1)
@@ -77,35 +77,54 @@ if uploaded_port is not None:
     if st.sidebar.button("تأكيد تحميل المحفظة"):
         st.session_state.portfolio = json.load(uploaded_port)
         st.rerun()
-# الإضافة 1: محرك تحليل الأخبار وتأثيرها الحقيقي على كل سهم
 @st.cache_data(ttl=600)
-def analyze_stock_news(company_name, symbol):
+def analyze_stock_news(company_name):
     try:
         clean_name = company_name.split("-")[0].strip()
         query = urllib.parse.quote(f"{clean_name} البورصة المصرية")
         rss_url = f"https://google.com{query}&hl=ar&gl=EG&ceid=EG:ar"
         feed = feedparser.parse(rss_url)
         if not feed.entries:
-            return "محايد (لا توجد أخبار حديثة)", "لم ترصد إفصاحات مؤثرة اليوم"
-        
+            return "محايد", "لا توجد أخبار حديثة"
         pos_words = ["أرباح", "نمو", "توزيع", "كوبون", "ارتفاع", "صعود", "استحواذ", "توسع", "إيرادات", "فائض", "تعاقد", "موافقة"]
         neg_words = ["خسائر", "تراجع", "هبوط", "شطب", "إيقاف", "مديونية", "غرامة", "انخفاض", "أزمة", "تحقيق", "عجز"]
-        
         score = 0
         latest_title = feed.entries[0].title
         for entry in feed.entries[:3]:
-            title = entry.title
-            score += sum(1 for w in pos_words if w in title)
-            score -= sum(1 for w in neg_words if w in title)
-            
+            score += sum(1 for w in pos_words if w in entry.title)
+            score -= sum(1 for w in neg_words if w in entry.title)
         if score > 0:
-            return "إيجابي (داعم للصعود)", latest_title[:75]
+            return "إيجابي", latest_title[:65]
         elif score < 0:
-            return "سلبي (تحذير مخاطر)", latest_title[:75]
-        else:
-            return "محايد (تأثير محدود)", latest_title[:75]
+            return "سلبي", latest_title[:65]
+        return "محايد", latest_title[:65]
     except Exception:
-        return "محايد (تعذر جلب الخبر)", "غير متاح"
+        return "محايد", "غير متاح"
+
+# الإضافة 3: محرك الاختبار التاريخي (Backtesting) لأي سهم
+@st.cache_data(ttl=3600)
+def run_stock_backtest(symbol):
+    try:
+        hist = yf.download(f"{symbol}.CA", period="1y", interval="1d", progress=False)
+        if hist.empty or len(hist) < 40:
+            return None
+        if isinstance(hist.columns, pd.MultiIndex):
+            hist.columns = hist.columns.get_level_values(0)
+        hist["Vol_Avg"] = hist["Volume"].rolling(10).mean()
+        hist["EMA20"] = hist["Close"].ewm(span=20).mean()
+        hist["Future_5d"] = hist["Close"].shift(-5)
+        
+        # محاكاة استراتيجية اختراق السيولة فوق المتوسط
+        signals = hist[(hist["Volume"] > 1.5 * hist["Vol_Avg"]) & (hist["Close"] > hist["EMA20"])].dropna(subset=["Future_5d"])
+        if len(signals) == 0:
+            return None
+        returns = ((signals["Future_5d"] - signals["Close"]) / signals["Close"]) * 100
+        win_rate = round((len(returns[returns > 0]) / len(returns)) * 100, 1)
+        avg_ret = round(returns.mean(), 2)
+        max_dd = round(returns.min(), 2)
+        return {"عدد_الإشارات": len(signals), "نسبة_النجاح_%": win_rate, "متوسط_العائد_%": avg_ret, "أقصى_تراجع_%": max_dd}
+    except Exception:
+        return None
 
 @st.cache_data(ttl=120)
 def fetch_live_egx():
@@ -122,7 +141,7 @@ def fetch_live_egx():
             "volume", "average_volume_10d_calc", "change", "RSI", "MACD.macd", "MACD.signal",
             "EMA50", "SMA200", "BB.lower", "BB.upper", "ATR",
             "price_earnings_ttm", "earnings_per_share_basic_ttm", "book_value_per_share_fq",
-            "debt_to_equity", "net_margin", "dividend_yield_recent"
+            "debt_to_equity", "dividend_yield_recent"
         ],
         "sort": {"sortBy": "volume", "sortOrder": "desc"},
         "range": [0, 300]
@@ -133,7 +152,7 @@ def fetch_live_egx():
         "الرمز", "اسم_الشركة", "القطاع", "السعر", "الفتح", "الأعلى", "الأدنى",
         "حجم_التداول", "متوسط_الحجم_10أيام", "التغير_%", "RSI", "MACD", "MACD_Signal",
         "EMA50", "SMA200", "BB_Lower", "BB_Upper", "ATR",
-        "مكرر_الربحية", "ربحية_السهم", "القيمة_الدفترية", "الديون_للملكية", "هامش_الربح_%", "التوزيع_%"
+        "مكرر_الربحية", "ربحية_السهم", "القيمة_الدفترية", "الديون_للملكية", "التوزيع_%"
     ]
     df = pd.DataFrame(rows, columns=cols).dropna(subset=["السعر", "حجم_التداول"])
     df["القطاع"] = df["القطاع"].fillna("أخرى")
@@ -143,49 +162,46 @@ def fetch_live_egx():
     df["قوة_الإغلاق"] = ((df["السعر"] - df["الأدنى"]) / day_range).fillna(0.5)
     df["ATR_Safe"] = df["ATR"].fillna(df["السعر"] * 0.03)
     
-    # حساب القيمة العادلة (معادلة جراهام)
+    # الإضافة 2: تحليل اتجاه السيولة المؤسسية (تجميع vs تصريف)
+    cond_inst_buy = (df["مضاعف_السيولة"] >= 1.5) & (df["قوة_الإغلاق"] >= 0.60)
+    cond_inst_sell = (df["مضاعف_السيولة"] >= 1.5) & (df["قوة_الإغلاق"] <= 0.35)
+    df["اتجاه_المؤسسات"] = np.where(cond_inst_buy, "تجميع مؤسسي قوي", np.where(cond_inst_sell, "تصريف وبيع مؤسسي", "تداول طبيعي"))
+    
     eps = df["ربحية_السهم"].fillna(0)
     bvps = df["القيمة_الدفترية"].fillna(0)
     graham_val = np.where((eps > 0) & (bvps > 0), np.sqrt(22.5 * eps * bvps), np.nan)
     df["القيمة_العادلة"] = np.round(graham_val, 2)
     df["خصم_التقييم_%"] = np.round(((df["القيمة_العادلة"] - df["السعر"]) / df["السعر"]) * 100, 1)
     
-    # الإضافة 2: التقييم الكمي الفعلي والمقارنة القطاعية (Peer Comparison)
     s_liq = np.minimum(df["مضاعف_السيولة"] * 15, 40)
     s_close = df["قوة_الإغلاق"] * 25
     s_trend = np.where(df["السعر"] > df["EMA50"].fillna(0), 20, 5)
     s_macd = np.where(df["MACD"] > df["MACD_Signal"], 15, 0)
-    df["التقييم_الفني_%"] = (s_liq + s_close + s_trend + s_macd).round(0).astype(int)
-    
-    # ترتيب الشركة مقارنة بمنافسيها في نفس القطاع
-    df["ترتيب_القطاع"] = df.groupby("القطاع")["التقييم_الفني_%"].rank(ascending=False, method="min").astype(int)
-    df["إجمالي_القطاع"] = df.groupby("القطاع")["الرمز"].transform("count")
-    df["المقارنة_القطاعية"] = df["ترتيب_القطاع"].astype(str) + " من " + df["إجمالي_القطاع"].astype(str)
+    df["درجة_الثقة_%"] = (s_liq + s_close + s_trend + s_macd).round(0).astype(int)
     return df
 
-if st.button("تحديث البيانات وتشغيل المستشار الذكي", type="primary"):
+if st.button("تحديث البيانات وتشغيل المستشار الشامل", type="primary"):
     st.cache_data.clear()
 try:
     market_df = fetch_live_egx()
 
-    # مؤشر حرارة السوق
+    # مؤشر حرارة السوق والسيولة المؤسسية العامة
     up_stocks = len(market_df[market_df["التغير_%"] > 0])
     down_stocks = len(market_df[market_df["التغير_%"] < 0])
     market_ratio = round((up_stocks / max(up_stocks + down_stocks, 1)) * 100, 1)
-    if market_ratio >= 60:
-        mood_text = f"صاعد وقوي ({market_ratio}% خضراء) - بيئة ممتازة للشراء"
-    elif market_ratio >= 40:
-        mood_text = f"متذبذب ({market_ratio}% صاعد) - انتق الأسهم عالية السيولة فقط"
-    else:
-        mood_text = f"هابط ({market_ratio}% فقط صاعد) - احذر وقلل حجم صفقاتك"
-    st.info(f"مؤشر حرارة البورصة المصرية اليوم: {mood_text}")
+    inst_acc_count = len(market_df[market_df["اتجاه_المؤسسات"] == "تجميع مؤسسي قوي"])
+    
+    st.info(
+        f"حالة السوق المباشرة: نسبة الصعود {market_ratio}% ({up_stocks} سهم صاعد مقابل {down_stocks} هابط) | "
+        f"رصد تجميع مؤسسي في {inst_acc_count} سهماً اليوم."
+    )
 
     scan_df = market_df.copy()
     if sharia_filter:
         banned = ["بنك", "مصرف", "قروض", "تمويل", "تأمين", "قابضة مالية", "هيرميس", "سي آي كابيتال", "بلتون", "فوري"]
         scan_df = scan_df[(~scan_df["اسم_الشركة"].str.contains("|".join(banned), na=False)) & (~scan_df["القطاع"].str.contains("Finance|بنوك|مالية", case=False, na=False))]
 
-    # إضافة مستويات الدخول والأهداف ووقف الخسارة لجميع الأسهم النشطة
+    # حساب مستويات الدخول والأهداف ووقف الخسارة وإدارة المخاطر
     scan_df["سعر_الدخول"] = scan_df["السعر"]
     scan_df["وقف_الخسارة"] = (scan_df["السعر"] - (1.5 * scan_df["ATR_Safe"])).round(2)
     scan_df["الهدف_الأول"] = (scan_df["السعر"] + (2.0 * scan_df["ATR_Safe"])).round(2)
@@ -193,49 +209,54 @@ try:
     scan_df["الهدف_الثالث"] = (scan_df["السعر"] + (5.0 * scan_df["ATR_Safe"])).round(2)
     scan_df["العائد_للمخاطرة"] = (((scan_df["الهدف_الثاني"] - scan_df["السعر"]) / (scan_df["السعر"] - scan_df["وقف_الخسارة"]).replace(0, 1))).round(2)
 
-    # التصنيف الثلاثي المبني على معايير حقيقية
+    # الفرص الذهبية الجاهزة للشراء
     short_term = scan_df[
         (scan_df["السيولة_مليون"] >= min_turnover) &
         (scan_df["مضاعف_السيولة"] >= min_liq) &
         (scan_df["التغير_%"].between(0.1, max_chg)) &
         (scan_df["RSI"].between(45, 70)) &
         (scan_df["العائد_للمخاطرة"] >= 2.0)
-    ].sort_values(by="التقييم_الفني_%", ascending=False).head(5).copy()
+    ].sort_values(by="درجة_الثقة_%", ascending=False).head(5).copy()
 
-    med_term = scan_df[
-        (scan_df["السيولة_مليون"] >= 3.0) &
-        (scan_df["السعر"] > scan_df["EMA50"].fillna(0)) &
-        (scan_df["EMA50"].fillna(0) > scan_df["SMA200"].fillna(0)) &
-        (scan_df["مكرر_الربحية"] > 0) &
-        (scan_df["العائد_للمخاطرة"] >= 2.0)
-    ].sort_values(by="مضاعف_السيولة", ascending=False).head(5).copy()
-
-    long_term = scan_df[
-        (scan_df["السيولة_مليون"] >= 2.0) &
-        (scan_df["مكرر_الربحية"] > 0) &
-        (scan_df["مكرر_الربحية"] <= 13) &
-        (scan_df["الديون_للملكية"].fillna(0.5) < 1.5) &
-        (scan_df["خصم_التقييم_%"].fillna(0) >= 10)
-    ].sort_values(by="خصم_التقييم_%", ascending=False).head(5).copy()
-
-    # تحليل الأخبار لأفضل الفرص قصيرة الأجل تلقائياً
+    # تحليل الأخبار وحساب حجم الاستثمار الآمن لكل سهم مرشح
     if not short_term.empty:
-        news_impacts, news_headlines = [], []
+        news_impacts, news_heads, rec_shares, rec_costs, reasons = [], [], [], [], []
+        risk_budget = cash_available * (max_risk_pct / 100)
         for _, r in short_term.iterrows():
-            imp, head = analyze_stock_news(r["اسم_الشركة"], r["الرمز"])
+            imp, head = analyze_stock_news(r["اسم_الشركة"])
             news_impacts.append(imp)
-            news_headlines.append(head)
+            news_heads.append(head)
+            
+            # إدارة المخاطر: تحجيم الصفقة حسب وقف الخسارة وبحد أقصى 20% من رأس المال
+            loss_per_share = max(r["سعر_الدخول"] - r["وقف_الخسارة"], 0.01)
+            safe_qty = int(min(risk_budget / loss_per_share, (cash_available * 0.20) / r["سعر_الدخول"]))
+            rec_shares.append(safe_qty)
+            rec_costs.append(round(safe_qty * r["سعر_الدخول"], 0))
+            reasons.append(f"{r['اتجاه_المؤسسات']} ({r['مضاعف_السيولة']:.1f}x) + خبر {imp}")
+            
         short_term["تأثير_الأخبار"] = news_impacts
-        short_term["أحدث_خبر"] = news_headlines
-        # استبعاد أي سهم عليه أخبار سلبية مؤكدة
+        short_term["أحدث_خبر"] = news_heads
+        short_term["الكمية_الآمنة"] = rec_shares
+        short_term["التكلفة_جنيه"] = rec_costs
+        short_term["سبب_التوصية"] = reasons
+        short_term["المدة_المتوقعة"] = "3 - 10 جلسات"
         safe_short = short_term[~short_term["تأثير_الأخبار"].str.contains("سلبي")].copy()
     else:
         safe_short = pd.DataFrame()
 
-    # تحليل محفظتك الحالية
+    # الإضافة 1: نظام الإنذار المبكر (تجميع صامت قبل الانطلاق)
+    early_warning_df = scan_df[
+        (scan_df["السيولة_مليون"] >= 2.5) &
+        (scan_df["مضاعف_السيولة"] >= 1.4) &
+        (scan_df["التغير_%"].between(-0.5, 1.8)) &
+        (scan_df["قوة_الإغلاق"] >= 0.65) &
+        (scan_df["RSI"].between(40, 62))
+    ].sort_values(by="مضاعف_السيولة", ascending=False).head(6).copy()
+
+    # تحليل المحفظة الشخصية والتنبيهات التلقائية
     port_records = []
     total_invested, total_current = 0.0, 0.0
-    sell_list, hold_list, swap_list = [], [], []
+    alerts_list = []
 
     for item in st.session_state.portfolio:
         sym, buy_p, qty = item["الرمز"], item["سعر_الشراء"], item["الكمية"]
@@ -253,174 +274,143 @@ try:
             target_p = round(buy_p + (2.5 * row["ATR_Safe"]), 2)
 
             if curr_p <= stop_p or pnl_pct <= -5.0:
-                decision, reason = "بيع فورا (وقف خسارة)", f"كسر مستوى الأمان ({stop_p})"
-                sell_list.append(sym)
+                decision = "تنبيه بيع فوري (كسر وقف الخسارة)"
+                alerts_list.append(f"🔴 بيع {sym}: السعر ({curr_p}) كسر وقف الخسارة ({stop_p})")
             elif curr_p >= target_p or row["RSI"] >= 73:
-                decision, reason = "بيع لجني الأرباح", f"وصل للهدف ({target_p})"
-                sell_list.append(sym)
-            elif not safe_short.empty and (safe_short.iloc[0]["التقييم_الفني_%"] - row["التقييم_الفني_%"] >= 25) and pnl_pct < 2.0:
-                best_alt = safe_short.iloc[0]["الرمز"]
-                decision, reason = f"استبدل بـ ({best_alt})", f"سهمك راكد بينما {best_alt} يتفوق فنيا وإخباريا"
-                swap_list.append(f"{sym} -> {best_alt}")
+                decision = "تنبيه جني أرباح (وصل للهدف)"
+                alerts_list.append(f"🟢 بيع {sym}: السعر ({curr_p}) حقق الهدف ({target_p})")
             else:
-                decision, reason = "احتفظ (Hold)", f"في مسار آمن نحو الهدف ({target_p})"
-                hold_list.append(sym)
+                decision = "احتفظ (في مسار الهدف)"
 
             port_records.append({
                 "الرمز": sym, "سعر_الشراء": buy_p, "السعر_الحالي": curr_p, "الكمية": qty,
                 "الربح_الخسارة_جنيه": round(pnl, 1), "العائد_%": round(pnl_pct, 2),
-                "وقف_الخسارة": stop_p, "الهدف": target_p, "القرار_الذكي": decision, "السبب": reason
+                "وقف_الخسارة": stop_p, "الهدف": target_p, "التنبيه_والقرار": decision
             })
+    # الإضافة 5: عرض التنبيهات التلقائية وخلاصة القرارات النهائية
+    if alerts_list:
+        for al in alerts_list:
+            st.error(al)
 
-    total_portfolio_value = total_current + cash_available
-    total_pnl = total_current - total_invested
-    # الإضافة 4: التقرير اليومي التلقائي والقرارات النهائية
-    st.subheader("التقرير اليومي التلقائي للمستشار الذكي")
-    
-    watch_df = scan_df[(scan_df["السيولة_مليون"] >= 3.0) & (scan_df["مضاعف_السيولة"].between(1.2, 1.5)) & (scan_df["RSI"].between(45, 60))].head(5)
-    avoid_df = market_df[(market_df["RSI"] > 75) | ((market_df["RSI"] < 30) & (market_df["مكرر_الربحية"] < 0))].head(5)
-
-    c_buy, c_wait, c_avoid = st.columns(3)
-    with c_buy:
-        if not safe_short.empty:
-            top = safe_short.iloc[0]
-            st.success(f"أفضل فرص الشراء اليوم:\n\n1. **{top['الرمز']}** (دخول: {top['سعر_الدخول']} | هدف: {top['الهدف_الأول']} | وقف: {top['وقف_الخسارة']})\n\nتأثير الأخبار: {top['تأثير_الأخبار']}")
-        else:
-            st.info("أفضل فرص الشراء اليوم:\n\nلا توجد فرصة مطابقة لجميع شروط الأمان حاليا.")
-    with c_wait:
-        wait_syms = ", ".join(watch_df["الرمز"].tolist()) if not watch_df.empty else "لا يوجد"
-        st.warning(f"أسهم تستحق الانتظار والمراقبة:\n\n{wait_syms}\n\n(تجمع سيولة وتقترب من نقطة الاختراق)")
-    with c_avoid:
-        avoid_syms = ", ".join(avoid_df["الرمز"].tolist()) if not avoid_df.empty else "لا يوجد"
-        st.error(f"أسهم يجب تجنبها اليوم:\n\n{avoid_syms}\n\n(تشبع شرائي خطير أو تدهور مالي)")
-
-    # زر تسجيل توصيات اليوم في سجل التقييم التاريخي
+    st.subheader("خلاصة قرارات المستشار الذكي (جاهزة للتنفيذ)")
     if not safe_short.empty:
-        if st.button("تسجيل توصيات اليوم في سجل التقييم لمتابعة نتائجها مستقبلا"):
+        top = safe_short.iloc[0]
+        st.success(
+            f"أقوى توصية شراء الآن: **{top['الرمز']}** ({top['اسم_الشركة']}) | "
+            f"درجة الثقة: **{top['درجة_الثقة_%']}%** | سعر الدخول: **{top['سعر_الدخول']}** ج.م | "
+            f"الأهداف: **{top['الهدف_الأول']}** ثم **{top['الهدف_الثاني']}** | وقف الخسارة: **{top['وقف_الخسارة']}** | "
+            f"الكمية الآمنة لمحفظتك: **{top['الكمية_الآمنة']} سهم** (بتكلفة {top['التكلفة_جنيه']:,.0f} ج.م)"
+        )
+        
+        if st.button("تثبيت توصيات اليوم في سجل الأداء لمتابعة نتائجها"):
             today_str = datetime.now().strftime("%Y-%m-%d")
-            existing_keys = {(r["التاريخ"], r["الرمز"]) for r in st.session_state.recs_history}
-            added_count = 0
+            existing = {(r["التاريخ"], r["الرمز"]) for r in st.session_state.recs_history}
             for _, r in safe_short.iterrows():
-                if (today_str, r["الرمز"]) not in existing_keys:
+                if (today_str, r["الرمز"]) not in existing:
                     st.session_state.recs_history.append({
-                        "التاريخ": today_str,
-                        "الرمز": r["الرمز"],
-                        "اسم_الشركة": r["اسم_الشركة"],
-                        "سعر_التوصية": float(r["سعر_الدخول"]),
-                        "الهدف_الأول": float(r["الهدف_الأول"]),
-                        "وقف_الخسارة": float(r["وقف_الخسارة"])
+                        "التاريخ": today_str, "الرمز": r["الرمز"], "سعر_التوصية": float(r["سعر_الدخول"]),
+                        "الهدف": float(r["الهدف_الأول"]), "وقف_الخسارة": float(r["وقف_الخسارة"])
                     })
-                    added_count += 1
             save_recs_to_disk()
-            st.success(f"تم تسجيل {added_count} توصية جديدة بنجاح في سجل المتابعة!")
+            st.success("تم حفظ التوصيات في السجل بنجاح!")
+    else:
+        st.warning("لا توجد فرص شراء تحقق معايير الأمان والعائد إلى المخاطرة (2:1) حالياً. الاحتفاظ بالكاش أفضل.")
 
     st.divider()
 
-    # التبويبات الشاملة (تحافظ على كل الوظائف القديمة + الجديدة)
+    # التبويبات النهائية المتكاملة
     tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-        "فرص الاستثمار (قصير/متوسط/طويل)",
-        "سجل وتقييم التوصيات السابقة",
+        "خلاصة التوصيات وإدارة المخاطر",
+        "نظام الإنذار المبكر",
+        "الاختبار التاريخي (Backtesting)",
+        "سجل تقييم التوصيات",
         "محفظتي الشخصية",
-        "القيمة العادلة والارتداد",
-        "الفحص البصري (الشارت)",
-        "خريطة القطاعات"
+        "خريطة السيولة والقطاعات"
     ])
 
     with tab1:
-        st.markdown("### 1. استثمار قصير الأجل (مضاربة وزخم مدعوم بالأخبار والسيولة)")
         if not safe_short.empty:
-            cols_s = ["الرمز", "اسم_الشركة", "المقارنة_القطاعية", "سعر_الدخول", "الهدف_الأول", "الهدف_الثاني", "الهدف_الثالث", "وقف_الخسارة", "العائد_للمخاطرة", "تأثير_الأخبار", "أحدث_خبر"]
-            st.dataframe(safe_short[cols_s], use_container_width=True, hide_index=True)
-        else:
-            st.info("لا توجد فرص قصيرة الأجل آمنة حاليا.")
+            cols_main = [
+                "الرمز", "اسم_الشركة", "درجة_الثقة_%", "سعر_الدخول", "الهدف_الأول",
+                "الهدف_الثاني", "الهدف_الثالث", "وقف_الخسارة", "الكمية_الآمنة",
+                "التكلفة_جنيه", "المدة_المتوقعة", "سبب_التوصية"
+            ]
+            st.dataframe(safe_short[cols_main], use_container_width=True, hide_index=True)
 
-        st.markdown("### 2. استثمار متوسط الأجل (1 - 3 أشهر | اتجاه صاعد مؤكد)")
-        if not med_term.empty:
-            cols_m = ["الرمز", "اسم_الشركة", "القطاع", "المقارنة_القطاعية", "سعر_الدخول", "الهدف_الأول", "الهدف_الثاني", "وقف_الخسارة", "مكرر_الربحية"]
-            st.dataframe(med_term[cols_m].round(2), use_container_width=True, hide_index=True)
-        else:
-            st.info("لا توجد فرص متوسطة الأجل مطابقة حاليا.")
-
-        st.markdown("### 3. استثمار طويل الأجل (6+ أشهر | قيمة عادلة وتوزيعات نقدية)")
-        if not long_term.empty:
-            cols_l = ["الرمز", "اسم_الشركة", "القطاع", "السعر", "القيمة_العادلة", "خصم_التقييم_%", "مكرر_الربحية", "التوزيع_%", "الديون_للملكية"]
-            st.dataframe(long_term[cols_l].round(2), use_container_width=True, hide_index=True)
-        else:
-            st.info("لا توجد فرص طويلة الأجل مطابقة حاليا.")
+        st.markdown("### فرص الاستثمار المتوسط والطويل (قيمة عادلة وتوزيعات)")
+        long_df = scan_df[(scan_df["مكرر_الربحية"] > 0) & (scan_df["مكرر_الربحية"] <= 13) & (scan_df["خصم_التقييم_%"].fillna(0) >= 10) & (scan_df["السيولة_مليون"] >= 2.0)].head(5)
+        if not long_df.empty:
+            st.dataframe(long_df[["الرمز", "اسم_الشركة", "القطاع", "السعر", "القيمة_العادلة", "خصم_التقييم_%", "مكرر_الربحية", "التوزيع_%"]].round(2), use_container_width=True, hide_index=True)
 
     with tab2:
-        st.subheader("تقييم أداء التوصيات السابقة بالأرقام الحية")
-        if not st.session_state.recs_history:
-            st.info("السجل فارغ حاليا. اضغط على زر (تسجيل توصيات اليوم في سجل التقييم) بالأعلى لبدء تتبع دقة النظام.")
+        st.subheader("رادار الإنذار المبكر (أسهم تشهد تجميعاً مؤسسياً صامتاً قبل الانطلاق)")
+        st.caption("المعيار: سيولة مرتفعة (>1.4x) + إغلاق قرب القمة + السعر لم يرتفع بعد بأكثر من 1.8%")
+        if not early_warning_df.empty:
+            st.dataframe(early_warning_df[["الرمز", "اسم_الشركة", "القطاع", "السعر", "التغير_%", "مضاعف_السيولة", "السيولة_مليون", "اتجاه_المؤسسات", "الهدف_الأول", "وقف_الخسارة"]].round(2), use_container_width=True, hide_index=True)
         else:
-            eval_rows = []
-            wins, closed_trades = 0, 0
-            for rec in st.session_state.recs_history:
-                m_row = market_df[market_df["الرمز"] == rec["الرمز"]]
-                if not m_row.empty:
-                    live_p = float(m_row.iloc[0]["السعر"])
-                    chg_pct = round(((live_p - rec["سعر_التوصية"]) / rec["سعر_التوصية"]) * 100, 2)
-                    if live_p >= rec["الهدف_الأول"]:
-                        status = "ناجحة (حققت الهدف)"
-                        wins += 1
-                        closed_trades += 1
-                    elif live_p <= rec["وقف_الخسارة"]:
-                        status = "خاسرة (ضربت الوقف)"
-                        closed_trades += 1
-                    elif chg_pct > 0:
-                        status = "مفتوحة (رابحة حاليا)"
-                        wins += 1
-                        closed_trades += 1
-                    else:
-                        status = "مفتوحة (تحت سعر الدخول)"
-                        closed_trades += 1
-                    eval_rows.append({
-                        "التاريخ": rec["التاريخ"], "الرمز": rec["الرمز"], "سعر_التوصية": rec["سعر_التوصية"],
-                        "السعر_الحالي": live_p, "الهدف": rec["الهدف_الأول"], "وقف_الخسارة": rec["وقف_الخسارة"],
-                        "العائد_الفعلي_%": chg_pct, "الحالة": status
-                    })
-            win_rate = round((wins / max(closed_trades, 1)) * 100, 1)
-            st.metric("نسبة نجاح توصيات النظام حتى الآن", f"{win_rate}%", f"من إجمالي {len(eval_rows)} توصية مسجلة")
-            st.dataframe(pd.DataFrame(eval_rows), use_container_width=True, hide_index=True)
+            st.info("لا توجد إشارات تجميع صامت مطابقة حالياً.")
 
     with tab3:
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("إجمالي المحفظة + الكاش", f"{total_portfolio_value:,.0f} ج.م")
-        m2.metric("صافي الربح / الخسارة", f"{total_pnl:,.0f} ج.م", f"{round((total_pnl/max(total_invested,1))*100, 2)}%")
-        m3.metric("قيمة الأسهم الحالية", f"{total_current:,.0f} ج.م")
-        m4.metric("الكاش المتاح", f"{cash_available:,.0f} ج.م")
-        if port_records:
-            st.dataframe(pd.DataFrame(port_records), use_container_width=True, hide_index=True)
+        st.subheader("اختبار أداء الاستراتيجية على البيانات التاريخية (آخر 12 شهراً)")
+        test_list = safe_short["الرمز"].tolist() if not safe_short.empty else scan_df.head(20)["الرمز"].tolist()
+        sel_bt = st.selectbox("اختر سهماً لاختبار نسبة نجاح الاستراتيجية عليه تاريخياً:", test_list)
+        bt_res = run_stock_backtest(sel_bt)
+        if bt_res:
+            b1, b2, b3, b4 = st.columns(4)
+            b1.metric("عدد الإشارات التاريخية", f"{bt_res['عدد_الإشارات']} إشارة")
+            b2.metric("نسبة النجاح التاريخية", f"{bt_res['نسبة_النجاح_%']}%")
+            b3.metric("متوسط العائد خلال أسبوع", f"{bt_res['متوسط_العائد_%']}%")
+            b4.metric("أقصى تراجع مسجل", f"{bt_res['أقصى_تراجع_%']}%")
         else:
-            st.info("أضف أسهمك من القائمة الجانبية لمتابعتها وتحديد موعد بيعها.")
+            st.warning("البيانات التاريخية غير كافية لإجراء الاختبار على هذا الرمز.")
 
-    with tab4:
-        st.subheader("أسهم القيمة العادلة والارتداد من القيعان")
-        rebound_df = scan_df[(scan_df["RSI"] <= 38) & (scan_df["مكرر_الربحية"] > 0) & (scan_df["السيولة_مليون"] >= 2.0)]
-        if not rebound_df.empty:
-            st.dataframe(rebound_df[["الرمز", "اسم_الشركة", "السعر", "RSI", "القيمة_العادلة", "مكرر_الربحية", "السيولة_مليون"]].round(2), use_container_width=True, hide_index=True)
-        else:
-            st.info("لا توجد أسهم في تشبع بيعي متطرف حاليا.")
-
-    with tab5:
-        chart_options = safe_short["الرمز"].tolist() if not safe_short.empty else scan_df.head(25)["الرمز"].tolist()
-        sel = st.selectbox("اختر سهما لعرض الرسم البياني:", chart_options)
-        s_row = market_df[market_df["الرمز"] == sel].iloc[0]
-        s_stop = round(s_row["السعر"] - (1.5 * s_row["ATR_Safe"]), 2)
-        s_targ = round(s_row["السعر"] + (2.5 * s_row["ATR_Safe"]), 2)
-        hist = yf.download(f"{sel}.CA", period="6mo", interval="1d", progress=False)
+        # الرسم البياني التفاعلي
+        s_row = market_df[market_df["الرمز"] == sel_bt].iloc[0]
+        hist = yf.download(f"{sel_bt}.CA", period="6mo", interval="1d", progress=False)
         if not hist.empty:
             if isinstance(hist.columns, pd.MultiIndex):
                 hist.columns = hist.columns.get_level_values(0)
             fig = go.Figure()
-            fig.add_trace(go.Candlestick(x=hist.index, open=hist['Open'], high=hist['High'], low=hist['Low'], close=hist['Close'], name=sel))
-            fig.add_hline(y=s_targ, line_dash="dash", line_color="green", annotation_text=f"الهدف: {s_targ}")
-            fig.add_hline(y=s_row["السعر"], line_dash="dot", line_color="blue", annotation_text=f"الحالي: {s_row['السعر']}")
-            fig.add_hline(y=s_stop, line_dash="dash", line_color="red", annotation_text=f"وقف الخسارة: {s_stop}")
-            fig.update_layout(height=480, xaxis_rangeslider_visible=False, title=f"حركة سهم {sel} لآخر 6 أشهر")
+            fig.add_trace(go.Candlestick(x=hist.index, open=hist['Open'], high=hist['High'], low=hist['Low'], close=hist['Close'], name=sel_bt))
+            fig.add_hline(y=round(s_row["السعر"] + 2.0 * s_row["ATR_Safe"], 2), line_dash="dash", line_color="green", annotation_text="الهدف")
+            fig.add_hline(y=round(s_row["السعر"] - 1.5 * s_row["ATR_Safe"], 2), line_dash="dash", line_color="red", annotation_text="وقف الخسارة")
+            fig.update_layout(height=420, xaxis_rangeslider_visible=False, title=f"الشارت التاريخي لسهم {sel_bt}")
             st.plotly_chart(fig, use_container_width=True)
+
+    with tab4:
+        st.subheader("التقييم المستمر للتوصيات السابقة بالأرقام الحية")
+        if not st.session_state.recs_history:
+            st.info("لا توجد توصيات مسجلة بعد. اضغط على زر (تثبيت توصيات اليوم في سجل الأداء) لبدء التقييم.")
         else:
-            st.warning("البيانات التاريخية للرسم البياني غير متوفرة لهذا الرمز.")
+            eval_rows, wins, total_r = [], 0, 0
+            for rec in st.session_state.recs_history:
+                m_row = market_df[market_df["الرمز"] == rec["الرمز"]]
+                if not m_row.empty:
+                    live_p = float(m_row.iloc[0]["السعر"])
+                    chg = round(((live_p - rec["سعر_التوصية"]) / rec["سعر_التوصية"]) * 100, 2)
+                    total_r += 1
+                    if live_p >= rec["الهدف"] or chg > 0:
+                        wins += 1
+                        st_txt = "رابحة / حققت الهدف"
+                    elif live_p <= rec["وقف_الخسارة"]:
+                        st_txt = "ضربت وقف الخسارة"
+                    else:
+                        st_txt = "تحت سعر الدخول"
+                    eval_rows.append({"التاريخ": rec["التاريخ"], "الرمز": rec["الرمز"], "سعر_التوصية": rec["سعر_التوصية"], "السعر_الحالي": live_p, "العائد_%": chg, "النتيجة": st_txt})
+            st.metric("نسبة نجاح توصيات النظام", f"{round((wins/max(total_r,1))*100, 1)}%", f"من إجمالي {total_r} توصية")
+            st.dataframe(pd.DataFrame(eval_rows), use_container_width=True, hide_index=True)
+
+    with tab5:
+        total_val = total_current + cash_available
+        total_pnl = total_current - total_invested
+        p1, p2, p3 = st.columns(3)
+        p1.metric("إجمالي المحفظة + الكاش", f"{total_val:,.0f} ج.م")
+        p2.metric("صافي الربح / الخسارة", f"{total_pnl:,.0f} ج.م")
+        p3.metric("الكاش المتاح", f"{cash_available:,.0f} ج.م")
+        if port_records:
+            st.dataframe(pd.DataFrame(port_records), use_container_width=True, hide_index=True)
+        else:
+            st.info("أضف أسهمك من القائمة الجانبية لتتبع أرباحها وتلقي تنبيهات البيع التلقائية.")
 
     with tab6:
         sec_df = market_df.groupby("القطاع").agg(إجمالي_السيولة_مليون=("السيولة_مليون", "sum"), متوسط_التغير=("التغير_%", "mean"), عدد_الأسهم=("الرمز", "count")).sort_values(by="إجمالي_السيولة_مليون", ascending=False).reset_index()
@@ -428,4 +418,4 @@ try:
         st.dataframe(sec_df.round(2), use_container_width=True, hide_index=True)
 
 except Exception as e:
-    st.error(f"حدث خطأ في جلب البيانات: {e}")
+    st.error(f"حدث خطأ تقني: {e}")
