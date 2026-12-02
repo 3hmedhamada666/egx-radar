@@ -203,7 +203,8 @@ try:
 
     # حساب مستويات الدخول والأهداف ووقف الخسارة وإدارة المخاطر
     scan_df["سعر_الدخول"] = scan_df["السعر"]
-    scan_df["وقف_الخسارة"] = (scan_df["السعر"] - (1.5 * scan_df["ATR_Safe"])).round(2)
+    min_stop_dist = np.maximum(1.5 * scan_df["ATR_Safe"], scan_df["السعر"] * 0.025)
+    scan_df["وقف_الخسارة"] = (scan_df["السعر"] - min_stop_dist).round(3)
     scan_df["الهدف_الأول"] = (scan_df["السعر"] + (2.0 * scan_df["ATR_Safe"])).round(2)
     scan_df["الهدف_الثاني"] = (scan_df["السعر"] + (3.5 * scan_df["ATR_Safe"])).round(2)
     scan_df["الهدف_الثالث"] = (scan_df["السعر"] + (5.0 * scan_df["ATR_Safe"])).round(2)
@@ -241,6 +242,8 @@ try:
         short_term["سبب_التوصية"] = reasons
         short_term["المدة_المتوقعة"] = "3 - 10 جلسات"
         safe_short = short_term[~short_term["تأثير_الأخبار"].str.contains("سلبي")].copy()
+        safe_short["نقاط_الأخبار"] = np.where(safe_short["تأثير_الأخبار"] == "إيجابي", 10, 0)
+        safe_short = safe_short.sort_values(by=["نقاط_الأخبار", "درجة_الثقة_%"], ascending=False)
     else:
         safe_short = pd.DataFrame()
 
@@ -390,10 +393,13 @@ try:
                     chg = round(((live_p - rec["سعر_التوصية"]) / rec["سعر_التوصية"]) * 100, 2)
                     total_r += 1
                     target_val = rec.get("الهدف", rec.get("الهدف_الأول", rec["سعر_التوصية"] * 1.05))
-                    if live_p >= target_val or chg > 0:
-
+                    if live_p >= target_val:
                         wins += 1
-                        st_txt = "رابحة / حققت الهدف"
+                        st_txt = "ناجحة (حققت الهدف)"
+                    elif chg > 0:
+                        wins += 1
+                        st_txt = "مفتوحة (رابحة حاليا)"
+
                     elif live_p <= rec["وقف_الخسارة"]:
                         st_txt = "ضربت وقف الخسارة"
                     else:
