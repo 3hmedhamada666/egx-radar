@@ -332,7 +332,7 @@ try:
 
         c_btn1, c_btn2 = st.columns(2)
         with c_btn1:
-            if st.button("تثبيت توصيات اليوم في سجل الأداء لمتابعة نتائجها"):
+            if st.button("تثبيت توصيات اليوم في سجل الأداء لمتابعة نتائجها", key="save_recs_btn"):
                 today_str = datetime.now().strftime("%Y-%m-%d")
                 existing = {(r["التاريخ"], r["الرمز"]) for r in st.session_state.recs_history}
                 for _, r in safe_short.iterrows():
