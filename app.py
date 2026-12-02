@@ -295,7 +295,64 @@ try:
         for al in alerts_list:
             st.error(al)
 
-    st.subheader("خلاصة قرارات المستشار الذكي (جاهزة للتنفيذ)")
+    st.subheader("التقرير اليومي الموحد للمستشار الذكي (قرارات جاهزة للتنفيذ)")
+
+    wait_list_df = scan_df[(scan_df["السيولة_مليون"] >= 2.5) & (scan_df["مضاعف_السيولة"].between(1.2, 1.5)) & (scan_df["RSI"].between(45, 60))].head(4)
+    market_sell_df = market_df[(market_df["RSI"] > 75) | (market_df["اتجاه_المؤسسات"] == "تصريف وبيع مؤسسي")].head(4)
+
+    col_buy, col_wait, col_sell = st.columns(3)
+    with col_buy:
+        if not safe_short.empty:
+            buy_lines = [f"- **{r['الرمز']}**: دخول `{r['سعر_الدخول']}` | هدف1 `{r['الهدف_الأول']}` | هدف2 `{r['الهدف_الثاني']}` | وقف `{r['وقف_الخسارة']}` ({r['المدة_المتوقعة']})" for _, r in safe_short.head(3).iterrows()]
+            st.success("**1. أفضل الأسهم للشراء الآن:**\n\n" + "\n\n".join(buy_lines))
+        else:
+            st.info("**1. أفضل الأسهم للشراء الآن:**\n\nلا توجد فرص مطابقة لشروط الأمان حالياً. الاحتفاظ بالكاش أفضل.")
+
+    with col_wait:
+        if not wait_list_df.empty:
+            wait_lines = [f"- **{r['الرمز']}** ({r['السعر']} ج.م): سيولة `{r['مضاعف_السيولة']:.1f}x` - بانتظار اختراق المقاومة" for _, r in wait_list_df.iterrows()]
+            st.warning("**2. أسهم تستحق الانتظار والمراقبة:**\n\n" + "\n\n".join(wait_lines))
+        else:
+            st.warning("**2. أسهم تستحق الانتظار:**\n\nلا توجد أسهم في منطقة التجميع المبكر حالياً.")
+
+    with col_sell:
+        port_sells = [a for a in alerts_list]
+        mkt_sells = [f"- **{r['الرمز']}** ({r['السعر']} ج.م): {r['اتجاه_المؤسسات']} (RSI: {r['RSI']:.0f})" for _, r in market_sell_df.iterrows()]
+        all_sells = port_sells + mkt_sells
+        st.error("**3. أسهم للبيع أو التجنب الفوري:**\n\n" + ("\n\n".join(all_sells[:4]) if all_sells else "لا توجد إشارات بيع حادة حالياً."))
+
+    if not safe_short.empty:
+        num_picks = min(len(safe_short), 3)
+        per_stock_budget = round((cash_available * 0.80) / num_picks, 0)
+        st.info(
+            f"**خطة توزيع رأس المال المقترحة ({cash_available:,.0f} ج.م):** "
+            f"استثمر **{cash_available * 0.80:,.0f} ج.م** موزعة بالتساوي على أفضل **{num_picks}** فرص "
+            f"(بواقع **{per_stock_budget:,.0f} ج.م** لكل سهم)، واحتفظ بـ **{cash_available * 0.20:,.0f} ج.م** كاش للطوارئ."
+        )
+
+        c_btn1, c_btn2 = st.columns(2)
+        with c_btn1:
+            if st.button("تثبيت توصيات اليوم في سجل الأداء لمتابعة نتائجها"):
+                today_str = datetime.now().strftime("%Y-%m-%d")
+                existing = {(r["التاريخ"], r["الرمز"]) for r in st.session_state.recs_history}
+                for _, r in safe_short.iterrows():
+                    if (today_str, r["الرمز"]) not in existing:
+                        st.session_state.recs_history.append({
+                            "التاريخ": today_str, "الرمز": r["الرمز"], "سعر_التوصية": float(r["سعر_الدخول"]),
+                            "الهدف": float(r["الهدف_الأول"]), "وقف_الخسارة": float(r["وقف_الخسارة"])
+                        })
+                save_recs_to_disk()
+                st.success("تم حفظ التوصيات في السجل بنجاح!")
+
+        with c_btn2:
+            report_txt = f"التقرير اليومي للمستشار الذكي - {datetime.now().strftime('%Y-%m-%d %H:%M')}\n"
+            report_txt += f"رأس المال: {cash_available} ج.م | الكاش الاحتياطي: {cash_available*0.20:.0f} ج.م\n\n"
+            report_txt += "أفضل فرص الشراء:\n"
+            for _, r in safe_short.iterrows():
+                report_txt += f"- {r['الرمز']} ({r['اسم_الشركة']}): دخول {r['سعر_الدخول']} | هدف1 {r['الهدف_الأول']} | هدف2 {r['الهدف_الثاني']} | وقف {r['وقف_الخسارة']} | الكمية الآمنة {r['الكمية_الآمنة']} سهم\n"
+            st.download_button("تحميل التقرير اليومي كملف نصي", data=report_txt, file_name="EGX_Daily_Report.txt", mime="text/plain")
+
+    st.divider()
     if not safe_short.empty:
         top = safe_short.iloc[0]
         st.success(
