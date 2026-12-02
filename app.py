@@ -61,8 +61,13 @@ with st.sidebar.form("add_stock_form", clear_on_submit=True):
     new_sym = st.text_input("كود السهم (مثل MFPC):").upper().strip()
     new_price = st.number_input("سعر الشراء:", min_value=0.01, value=10.0, step=0.1)
     new_qty = st.number_input("عدد الأسهم:", min_value=1, value=100, step=10)
+    custom_target = st.number_input("الهدف السعري (اتركه 0 للحساب التلقائي):", min_value=0.0, value=0.0, step=0.1)
+    custom_stop = st.number_input("وقف الخسارة (اتركه 0 للحساب التلقائي):", min_value=0.0, value=0.0, step=0.1)
     if st.form_submit_button("إضافة للمحفظة") and new_sym:
-        st.session_state.portfolio.append({"الرمز": new_sym, "سعر_الشراء": new_price, "الكمية": new_qty})
+        st.session_state.portfolio.append({
+            "الرمز": new_sym, "سعر_الشراء": new_price, "الكمية": new_qty,
+            "الهدف_المخصص": custom_target, "الوقف_المخصص": custom_stop
+        })
         st.rerun()
 
 if st.session_state.portfolio:
@@ -261,6 +266,7 @@ try:
     total_invested, total_current = 0.0, 0.0
     alerts_list = []
 
+    hold_candidates = []
     for item in st.session_state.portfolio:
         sym, buy_p, qty = item["الرمز"], item["سعر_الشراء"], item["الكمية"]
         cost = buy_p * qty
@@ -273,10 +279,11 @@ try:
             total_current += val
             pnl = val - cost
             pnl_pct = ((curr_p - buy_p) / buy_p) * 100
-            stop_p = round(buy_p - (1.5 * row["ATR_Safe"]), 2)
-            target_p = round(buy_p + (2.5 * row["ATR_Safe"]), 2)
+            
+            stop_p = item.get("الوقف_المخصص", 0.0) if item.get("الوقف_المخصص", 0.0) > 0 else round(buy_p - (1.5 * row["ATR_Safe"]), 2)
+            target_p = item.get("الهدف_المخصص", 0.0) if item.get("الهدف_المخصص", 0.0) > 0 else round(buy_p + (2.5 * row["ATR_Safe"]), 2)
 
-            if curr_p <= stop_p or pnl_pct <= -5.0:
+            if curr_p <= stop_p:
                 decision = "تنبيه بيع فوري (كسر وقف الخسارة)"
                 alerts_list.append(f"🔴 بيع {sym}: السعر ({curr_p}) كسر وقف الخسارة ({stop_p})")
             elif curr_p >= target_p or row["RSI"] >= 73:
@@ -284,12 +291,17 @@ try:
                 alerts_list.append(f"🟢 بيع {sym}: السعر ({curr_p}) حقق الهدف ({target_p})")
             else:
                 decision = "احتفظ (في مسار الهدف)"
+                hold_candidates.append((row["درجة_الثقة_%"], f"**{sym}** (عائد حالي `{pnl_pct:+.1f}%` | متبقي للهدف `{target_p}` ج.م)"))
 
             port_records.append({
                 "الرمز": sym, "سعر_الشراء": buy_p, "السعر_الحالي": curr_p, "الكمية": qty,
                 "الربح_الخسارة_جنيه": round(pnl, 1), "العائد_%": round(pnl_pct, 2),
                 "وقف_الخسارة": stop_p, "الهدف": target_p, "التنبيه_والقرار": decision
             })
+
+    hold_candidates.sort(key=lambda x: x[0], reverse=True)
+    if hold_candidates:
+        st.success(f"💎 **أفضل سهم للاحتفاظ به في محفظتك حالياً:** {hold_candidates[0][1]} | مصدر البيانات: EGX/TradingView ({datetime.now().strftime('%H:%M')})")
     # الإضافة 5: عرض التنبيهات التلقائية وخلاصة القرارات النهائية
     if alerts_list:
         for al in alerts_list:
