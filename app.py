@@ -1,4 +1,4 @@
-# EGX Advisor v2 (مطوّر)  |  تشغيل: streamlit run app.py
+# EGX Advisor v2 (مطوّر) - المرحلة 1: إصلاح الأخطاء الحرجة  |  تشغيل: streamlit run app.py
 # pip install -r requirements.txt
 import base64, json, os, re, urllib.parse, zlib
 from datetime import datetime, timedelta, timezone
@@ -7,6 +7,16 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+
+from core.data_quality import check_price_divergence, check_staleness, screen
+from core.costs import fees_from_pct
+from core.dates import next_td
+from core.evaluation import evaluate_rec_bars
+from core.levels import compute_levels
+from core.portfolio import (account_summary, buy, cost_basis, parse_date, sell, unrealized_net,
+                            validate_positions, validate_trades)
+from core.risk import RiskLimits, plan_orders
+from core.storage import StorageError, load_json, save_json
 
 # ---- كل الاستيرادات الاختيارية في الأعلى (لو مكتبة ناقصة التطبيق يكمل بدونها) ----
 try:
@@ -38,44 +48,34 @@ except Exception:
     CAIRO = timezone(timedelta(hours=2))
     NOW = datetime.now(CAIRO)
 
-PORT_FILE, REC_FILE, LEGACY_REC_FILE = "portfolio.json", "recs_history.json", "recs.json"
+PORT_FILE, REC_FILE, LEGACY_REC_FILE, TRADES_FILE = "portfolio.json", "recs_history.json", "recs.json", "trades.json"
+FILES = {"port": PORT_FILE, "recs": REC_FILE, "trades": TRADES_FILE}
 MIN_LIQ_EGP = 1_000_000          # الحد الأدنى لقيمة التداول اليومية بالجنيه (السعر × الحجم)
 
 
-# ---------------- الحفظ المحلي ----------------
-def load_json(p):
-    try:
-        with open(p, encoding="utf-8") as f: return json.load(f)
-    except Exception: return []
-def save_json(p, data):
-    try:
-        with open(p, "w", encoding="utf-8") as f: json.dump(data, f, ensure_ascii=False, indent=1)
-    except Exception: pass
-
-def safe_date(s):
-    try: return datetime.strptime(str(s)[:10], "%Y-%m-%d").date()
-    except Exception: return NOW.date()
-
-def clean_port(data):
-    """تنظيف/فحص المحفظة المستوردة. بيرجع None لو الشكل غلط."""
-    if not isinstance(data, list): return None
-    out = []
-    for x in data:
-        try:
-            out.append(dict(sym=str(x["sym"]).upper().strip(), qty=int(x["qty"]), avg=float(x["avg"]),
-                            date=str(safe_date(x.get("date")))))
-        except Exception: continue
-    return out
-
+# ---------------- التحقق من الملفات (الحفظ الآمن في core/storage.py) ----------------
 def clean_recs(data):
-    if not isinstance(data, list): return None
-    out = []
-    for x in data:
+    """يرجع (القائمة أو None لو الشكل غلط، مشاكل). الصفوف المرفوضة تُذكر ولا تُحذف بصمت."""
+    if not isinstance(data, list): return None, ["سجل التوصيات ليس قائمة"]
+    out, problems = [], []
+    for i, x in enumerate(data):
         try:
-            out.append(dict(date=str(safe_date(x["date"])), sym=str(x["sym"]).upper().strip(), entry=float(x["entry"]),
-                            stop=float(x["stop"]), t1=float(x["t1"]), t2=float(x["t2"]), score=float(x["score"])))
-        except Exception: continue
-    return out
+            d = parse_date(x["date"])
+            if d is None: raise ValueError("تاريخ غير صالح")
+            row = dict(date=str(d), sym=str(x["sym"]).upper().strip(), entry=float(x["entry"]), stop=float(x["stop"]),
+                       t1=float(x["t1"]), t2=float(x["t2"]), score=float(x["score"]))
+            if not row["sym"] or not (0 < row["stop"] < row["entry"] < row["t1"]): raise ValueError("مستويات غير منطقية")
+            out.append(row)
+        except Exception as e:
+            problems.append(f"توصية {i + 1} مرفوضة: {e}")
+    return out, problems
+
+def elig_date(it):
+    """أقرب تاريخ بيع عادي T+2، أو None لو تاريخ الشراء غير معروف."""
+    d = parse_date(it.get("date"))
+    return next_td(d, 2) if d else None
+
+VALIDATORS = {"port": validate_positions, "recs": clean_recs, "trades": validate_trades}
 
 
 # ---------------- المزامنة السحابية عبر GitHub (اختيارية) ----------------
@@ -135,71 +135,59 @@ def gh_push(fname, data):
     except Exception as e:
         return False, type(e).__name__
 
-def sync_down():
-    """سحب من GitHub: لو الملف السحابي فيه بيانات يعتمد عليه. لو فاضي والمحلي فيه بيانات يرفع المحلي."""
-    if not _gh_cfg(): return ""
+def _key(kind): return f"{kind}_{MODE}"
+
+def sync_down(force=False):
+    """سحب من GitHub (وضع Real فقط). لا يستبدل بيانات محلية غير فارغة بصمت: لو الاختلاف موجود يُبلَّغ، والاستبدال
+    الصريح (force) يأخذ نسخة احتياطية أولًا. ملف سحابي غير صالح لا يمسح شيئًا."""
+    if MODE != "real" or not _gh_cfg(): return ""
     bad = []
-    for key, fname, cleaner in (("port", PORT_FILE, clean_port), ("recs", REC_FILE, clean_recs)):
+    for kind, fname in FILES.items():
         remote, _, err = gh_pull(fname)
-        local = st.session_state.get(key, [])
+        local = st.session_state.get(_key(kind), [])
         if err: bad.append(f"{fname}: {err}"); continue
-        if isinstance(remote, list) and (remote or not local):
-            remote = cleaner(remote) or []
-            st.session_state[key] = remote; save_json(fname, remote)
-        elif local:
-            ok, e = gh_push(fname, local)
-            if not ok: bad.append(f"{fname}: {e}")
-    if bad: return "⚠️ تعذرت المزامنة (" + " | ".join(bad) + ") - الشغل بالحفظ المحلي"
+        if remote is None:                                     # غير موجود سحابيًا: نرفع المحلي لو فيه بيانات
+            if local:
+                ok, e = gh_push(fname, local)
+                if not ok: bad.append(f"{fname}: {e}")
+            continue
+        clean, probs = VALIDATORS[kind](remote) if isinstance(remote, list) else (None, ["صيغة غير صالحة"])
+        if clean is None or (remote and not clean): bad.append(f"{fname}: الملف السحابي غير صالح (لم يُستبدل شيء)"); continue
+        if clean == local: continue
+        if not local or force:
+            try:
+                save_json(fname, clean)
+            except StorageError as e: bad.append(str(e)); continue
+            st.session_state[_key(kind)] = clean
+        elif clean: bad.append(f"{fname}: يوجد اختلاف بين المحلي والسحابي، لم يُستبدل شيء (استخدم زر سحب لو تريد اعتماد السحابي)")
+    if bad: return "⚠️ " + " | ".join(bad)
     return f"☁️ تمت المزامنة {NOW:%H:%M}"
 
 def sync_up():
-    if not _gh_cfg(): return ""
+    if MODE != "real" or not _gh_cfg(): return ""
     bad = []
-    for fname, data in ((PORT_FILE, st.session_state.port), (REC_FILE, st.session_state.recs)):
-        ok, e = gh_push(fname, data)
+    for kind, fname in FILES.items():
+        ok, e = gh_push(fname, st.session_state[_key(kind)])
         if not ok: bad.append(f"{fname}: {e}")
     if bad: return "⚠️ تعذر الرفع (" + " | ".join(bad) + ")"
     return f"☁️ تم الرفع {NOW:%H:%M}"
 
 def persist(kind):
-    """حفظ محلي دايمًا + رفع لـ GitHub لو مفعّل. بترجع رسالة حالة (فاضية لو GitHub مش مفعّل)."""
-    fname, data = (PORT_FILE, st.session_state.port) if kind == "port" else (REC_FILE, st.session_state.recs)
-    save_json(fname, data)
-    if not _gh_cfg(): return ""
+    """حفظ محلي آمن (+ GitHub لو مفعّل). بترجع (نجح الحفظ المحلي؟، رسالة). الوضع التجريبي لا يحفظ أي شيء أبدًا."""
+    if MODE != "real": return True, "(وضع تجريبي: لا يُحفظ على القرص ولا يُرفع)"
+    fname, data = FILES[kind], st.session_state[_key(kind)]
+    if st.session_state.get(f"blocked_{kind}"):
+        return False, f"⚠️ الحفظ متوقف لأن ملف {fname} الأصلي كان تالفًا. اضغط 'ابدأ ملفًا جديدًا' أو استرجع نسخة."
+    try:
+        save_json(fname, data)
+    except StorageError as e:
+        return False, f"⚠️ {e}"
+    if not _gh_cfg(): return True, ""
     ok, err = gh_push(fname, data)
     msg = f"☁️ اتحفظ على GitHub {NOW:%H:%M}" if ok else f"⚠️ تعذر الرفع لـ GitHub ({err}) - محفوظ محليًا فقط"
     st.session_state.gh_msg = msg
-    return msg
+    return True, msg
 
-if "port" not in st.session_state:
-    st.session_state.port = clean_port(load_json(PORT_FILE)) or []
-    _rc = load_json(REC_FILE) if os.path.exists(REC_FILE) else load_json(LEGACY_REC_FILE)
-    st.session_state.recs = clean_recs(_rc) or []
-    st.session_state.gh_msg = sync_down()
-
-def port_cost():
-    t = 0.0
-    for x in st.session_state.port:
-        try: t += float(x["qty"]) * float(x["avg"])
-        except Exception: pass
-    return t
-
-def add_to_port(sym, qty, price):
-    """إضافة سهم للمحفظة بنفس منطق نموذج الإضافة اليدوي (متوسط التكلفة لو السهم موجود) + حفظ."""
-    ex = next((x for x in st.session_state.port if x["sym"] == sym), None)
-    if ex:
-        tot = ex["qty"] + int(qty); ex["avg"] = round((ex["avg"] * ex["qty"] + price * int(qty)) / tot, 4)
-        ex["qty"] = tot; ex["date"] = str(NOW.date())
-    else:
-        st.session_state.port.append(dict(sym=sym, qty=int(qty), avg=float(price), date=str(NOW.date())))
-    return persist("port")
-
-def next_td(d, n):
-    """بعد n يوم تداول (الجمعة والسبت إجازة). الإجازات الرسمية غير محسوبة."""
-    while n > 0:
-        d += timedelta(days=1)
-        if d.weekday() not in (4, 5): n -= 1
-    return d
 
 def _flat(h):
     if h is None or len(h) == 0: return pd.DataFrame()
@@ -228,24 +216,64 @@ def sharia_mask(df):
 
 # ---------------- الشريط الجانبي ----------------
 sb = st.sidebar
-sb.header("إدارة المخاطر")
 demo = sb.checkbox("وضع تجريبي (بيانات وهمية للتجربة فقط)", False)
-cash = sb.number_input("رأس المال (جنيه)", 1000, 50_000_000, 30000, 1000)
-risk_pct = sb.slider("أقصى خسارة للصفقة (% من رأس المال)", 0.5, 3.0, 1.0, 0.25)
+MODE = "demo" if demo else "real"               # فصل كامل: بيانات Demo لا تُحفظ ولا تختلط ببيانات Real
+PK, RK, TK = _key("port"), _key("recs"), _key("trades")
+if demo: sb.warning("الوضع التجريبي: محفظتك الحقيقية غير ظاهرة ولا تُعدَّل، وكل ما تسجله هنا يضيع عند إغلاق الصفحة.")
+
+if PK not in st.session_state:
+    for _kind in FILES: st.session_state[_key(_kind)] = []
+    st.session_state[f"load_msgs_{MODE}"] = []
+    if MODE == "real":
+        for _kind, _fname in FILES.items():
+            _path = LEGACY_REC_FILE if (_kind == "recs" and not os.path.exists(_fname) and os.path.exists(LEGACY_REC_FILE)) else _fname
+            _res = load_json(_path)
+            if not _res.ok:                                           # ملف تالف: لا نكتب فوقه
+                st.session_state[f"blocked_{_kind}"] = True
+                st.session_state[f"load_msgs_{MODE}"].append(("error", _res.error)); continue
+            _clean, _probs = VALIDATORS[_kind](_res.data)
+            if _clean is None:
+                st.session_state[f"blocked_{_kind}"] = True
+                st.session_state[f"load_msgs_{MODE}"].append(("error", f"{_fname}: صيغة غير صالحة ولم يُحمَّل. الملف الأصلي لم يُمس.")); continue
+            st.session_state[_key(_kind)] = _clean
+            for _p in _probs: st.session_state[f"load_msgs_{MODE}"].append(("warning", f"{_fname}: {_p}"))
+        st.session_state.gh_msg = sync_down()
+POS, RECS, TRADES = st.session_state[PK], st.session_state[RK], st.session_state[TK]
+
+sb.header("إدارة المخاطر")
+cash = sb.number_input("إجمالي الأموال المودعة (جنيه)", 1000, 500_000_000, 30000, 1000,
+                       help="عدّله عند الإيداع أو السحب. صافي الربح/الخسارة المحقق من البيع يُضاف تلقائيًا.")
+reserve = sb.number_input("احتياطي نقدي لا يُستثمر (جنيه)", 0, 500_000_000, 0, 1000)
 cost_pct = sb.number_input("تكلفة الاتجاه الواحد % (عمولة + رسوم + دمغة)", 0.0, 2.0, 0.35, 0.05,
-                           help="راجع شركة السمسرة. التكلفة بتتحسب مرتين (شراء وبيع).")
+                           help="راجع شركة السمسرة (القيمة الافتراضية تقدير غير موثّق). التكلفة بتتحسب مرتين (شراء وبيع).")
+with sb.expander("حدود رأس المال والمخاطر (قابلة للتعديل)"):
+    risk_pct = st.number_input("مخاطرة الصفقة % من رأس المال", 0.1, 3.0, 0.5, 0.1)
+    max_open_pct = st.number_input("سقف المخاطر المفتوحة للمحفظة %", 0.5, 10.0, 2.0, 0.5)
+    max_inv_pct = st.number_input("أقصى نسبة استثمار من رأس المال %", 10.0, 100.0, 80.0, 5.0)
+    max_single_pct = st.number_input("أقصى نسبة في سهم واحد %", 5.0, 100.0, 20.0, 5.0)
 mode = sb.select_slider("الأسلوب", ["متحفظ", "متوازن", "مضارب"], "متوازن")
 MIN_TURN, MAX_CHG, MIN_VOLX = {"متحفظ": (10, 4, 1.5), "متوازن": (4, 5.5, 1.5), "مضارب": (2.5, 8, 2.0)}[mode]
 sharia = sb.checkbox("استبعاد البنوك والتمويل والخدمات المالية (تقريبي، مش فتوى)", False,
                      help="يستبعد: البنوك، التأمين، التمويل، الخدمات المالية غير المصرفية والوساطة، الدفع الإلكتروني، "
                           "التأجير التمويلي (هيرميس، بلتون، سي آي كابيتال، فوري، إي فاينانس، راية القابضة، كاتليست...). "
                           "مبني على الاسم والرمز فقط، ولا يفحص نسب الديون والفوائد.")
+verify_fresh = sb.checkbox("التحقق من حداثة السعر بمصدر ثانٍ (Yahoo) قبل أي توصية", True,
+                           help="يستبعد السهم لو آخر بيانات قديمة أو السعر يختلف كثيرًا عن المصدر الثاني. إيقافه يعني توصيات بسعر غير مؤكد.")
 
-invested = port_cost()                         # إجمالي تكلفة الأسهم المفتوحة
-free_cash = max(cash - invested, 0.0)          # الكاش الحر المتاح
-sb.metric("الكاش الحر المتاح", f"{free_cash:,.0f} ج")
-sb.caption(f"إجمالي تكلفة الأسهم المفتوحة: {invested:,.0f} ج من رأس مال {cash:,.0f} ج")
-if invested > cash: sb.warning("تكلفة المحفظة أكبر من رأس المال المدخل: الكاش الحر صفر ولن تُقترح صفقات جديدة.")
+fees = fees_from_pct(cost_pct)
+try:
+    RL = dict(risk_per_trade_pct=risk_pct, max_open_risk_pct=max_open_pct, max_invested_pct=max_inv_pct,
+              max_single_pct=max_single_pct, cash_reserve=float(reserve))
+    RiskLimits(**RL)
+except ValueError as _e:
+    sb.error(str(_e)); st.stop()
+acct = account_summary(cash, POS, TRADES, reserve, max_inv_pct)
+equity, invested, free_cash = acct["equity"], acct["invested"], acct["deployable"]
+sb.metric("الكاش المتاح للاستثمار", f"{free_cash:,.0f} ج")
+sb.caption(f"حقوق الملكية {equity:,.0f} ج (إيداعات {cash:,.0f} + محقق {acct['realized']:+,.0f}) | "
+           f"مستثمر بالتكلفة شاملة الرسوم {invested:,.0f} ج | كاش {acct['cash']:,.0f} ج | احتياطي {reserve:,.0f} ج")
+if acct["over_invested"]: sb.warning("تكلفة المحفظة أكبر من رأس المال المدخل: الكاش الحر صفر ولن تُقترح صفقات جديدة.")
+elif acct["over_cap"]: sb.warning(f"الاستثمار تجاوز سقف {max_inv_pct:.0f}% من رأس المال: لن تُقترح صفقات جديدة.")
 
 sb.markdown("---")
 sb.subheader("المزامنة السحابية (GitHub)")
@@ -253,7 +281,7 @@ if _gh_cfg():
     sb.caption(st.session_state.get("gh_msg") or "مفعّلة")
     _b1, _b2 = sb.columns(2)
     if _b1.button("سحب"):
-        st.session_state.gh_msg = sync_down(); st.rerun()
+        st.session_state.gh_msg = sync_down(force=True); st.rerun()
     if _b2.button("رفع"):
         st.session_state.gh_msg = sync_up(); st.rerun()
 else:
@@ -304,26 +332,26 @@ def fetch_demo():
         h52=p * r.uniform(1.0, 1.4, n), l52=p * .6, roe=r.uniform(-5, 30, n), revg=r.normal(15, 20, n),
         epsg=r.normal(15, 40, n)))
 
+LEVEL_COLS = ("stop", "t1", "t2", "entry_limit", "rr", "rr_t1", "risk_ps_worst")
+
+def _levels_row(price, atr, h52):
+    try: return compute_levels(price, atr, h52, fees)
+    except (ValueError, TypeError): return {}
+
 def enrich(d):
     d = d.dropna(subset=["price", "volume"]).copy(); d = d[d.price > 0]
     if d.empty: return d
-    d["sector"] = d.sector.fillna("أخرى")
+    d["sector"] = d.sector.fillna("أخرى")                      # تصنيف للعرض فقط
     d["turnover"] = d.price * d.volume / 1e6
     d["liq_ok"] = (d.price * d.volume) >= MIN_LIQ_EGP          # فلتر السيولة بالجنيه
-    d["volx"] = (d.volume / d.avgvol.replace(0, np.nan)).fillna(1.0)
-    d["cstr"] = ((d.price - d.low) / (d.high - d.low).replace(0, np.nan)).fillna(.5)
-    d["atr"] = d.ATR.fillna(d.price * .03); d["atrp"] = d.atr / d.price * 100
+    d["volx"] = d.volume / d.avgvol.where(d.avgvol > 0)        # الناقص يبقى NaN (لا نخترع نسبة 1.0)
+    d["cstr"] = (d.price - d.low) / (d.high - d.low).where(d.high > d.low)
+    d["atr"] = d.ATR.where(d.ATR > 0); d["atrp"] = d.atr / d.price * 100   # ATR الناقص يبقى NaN (لا نخترع 3%)
     ok = (d.eps > 0) & (d.bvps > 0)
     d["fair"] = np.where(ok, np.sqrt(22.5 * d.eps.clip(lower=0) * d.bvps.clip(lower=0)), np.nan)
     d["disc"] = (d.fair - d.price) / d.price * 100
-    c2 = cost_pct / 100 * 2
-    dist = np.maximum(1.5 * d.atr, .025 * d.price)
-    d["stop"] = (d.price - dist).round(3)
-    d["t1"] = (d.price + 2 * d.atr).round(2)
-    t2 = d.price + 3.5 * d.atr
-    res = d.h52   # لو المقاومة (قمة 52 أسبوع) أقرب من الهدف نخفض الهدف عندها
-    d["t2"] = np.where((res > d.price + 1.2 * d.atr) & (res < t2), res, t2).round(2)
-    d["rr"] = (((d.t2 - d.price) - d.price * c2) / (dist + d.price * c2)).round(2)  # صافي بعد التكاليف
+    lv = pd.DataFrame([_levels_row(p, a, h) for p, a, h in zip(d.price, d.atr, d.h52)], index=d.index)
+    for c in LEVEL_COLS: d[c] = lv[c] if c in lv else np.nan
     return d
 
 def lin(x, lo, hi):
@@ -460,23 +488,16 @@ def long_trend(h):
         if last < s50 and chg < -10: return "هابط"
     return "عرضي"
 
-def eval_rec(r, cp):
-    """نتيجة التوصية فعليًا: دخول بفتح اليوم التالي، وقف/هدف1 بالـ High/Low خلال 10 جلسات."""
+def eval_rec(r):
+    """تقييم توصية سابقة بشموع Yahoo الفعلية (المنطق في core/evaluation.py)."""
     try:
-        if yf is None: return "تعذر", None
+        if yf is None: return dict(status="تعذر", net_pct=None)
         h = _flat(yf.download(f"{r['sym']}.CA", start=r["date"], progress=False, auto_adjust=True))
-        if h.empty: return "لسه", None
+        if h.empty: return dict(status="لسه", net_pct=None)
         h.index = pd.to_datetime(h.index).tz_localize(None)
-        h = h[h.index > pd.Timestamp(r["date"])].head(10)
-        if h.empty: return "لسه", None
-        e = float(h.Open.iloc[0]); res, ex = "انتهت المدة", float(h.Close.iloc[-1])
-        for _, k in h.iterrows():
-            if k.Open <= r["stop"] or k.Low <= r["stop"]: res, ex = "وقف", min(float(k.Open), r["stop"]); break
-            if k.High >= r["t1"]: res, ex = "هدف1", max(float(k.Open), r["t1"]) if k.Open >= r["t1"] else r["t1"]; break
-        if res == "انتهت المدة" and len(h) < 10: res = "مفتوحة"
-        return res, round((ex / e - 1) * 100 - 2 * cp, 2)
+        return evaluate_rec_bars(r, h[h.index > pd.Timestamp(r["date"])], fees)
     except Exception:
-        return "تعذر", None
+        return dict(status="تعذر", net_pct=None)
 
 
 # ---------------- التشغيل ----------------
@@ -486,6 +507,7 @@ in_session = NOW.weekday() not in (4, 5) and 10 <= NOW.hour + NOW.minute / 60 <=
 if in_session:
     st.warning("الجلسة شغالة: قوة الإغلاق وسيولة اليوم لسه ناقصة، والتوصيات ممكن تتغير. الأدق تشغّله بعد الإغلاق.")
 if st.button("تحديث", type="primary"): st.cache_data.clear()
+for _lvl, _msg in st.session_state.get(f"load_msgs_{MODE}", []): getattr(st, _lvl)(_msg)
 
 try:
     raw = fetch_demo() if demo else fetch_live()
@@ -503,88 +525,106 @@ if sharia and not scan.empty:
 
 up, dn = int((mkt.chg > 0).sum()), int((mkt.chg < 0).sum())
 breadth = up / max(up + dn, 1) * 100
-idx = index_trend()
+idx = None if demo else index_trend()
 size_mult, regime = 1.0, f"اتساع السوق {breadth:.0f}% صاعد"
-if idx and idx[0] < idx[1]: size_mult, regime = .5, regime + " | EGX30 تحت متوسط 50 يوم"
+if demo: regime += " | وضع تجريبي"
+elif idx is None: size_mult, regime = .5, regime + " | تعذر قراءة EGX30: حالة السوق غير معروفة"
+elif idx[0] < idx[1]: size_mult, regime = .5, regime + " | EGX30 تحت متوسط 50 يوم"
 elif breadth < 40: size_mult = .5
-elif idx: regime += " | EGX30 فوق متوسط 50 يوم"
-st.info(regime + (" ← السوق ضعيف: الكود هيقلل أحجام الصفقات للنص." if size_mult < 1 else ""))
+else: regime += " | EGX30 فوق متوسط 50 يوم"
+st.info(regime + (" ← تحفظ: الكود هيقلل أحجام الصفقات للنص." if size_mult < 1 else ""))
+
+# ---- بوابة جودة البيانات: أي سهم ببيانات حرجة ناقصة/غير منطقية يُستبعد مع السبب ----
+scan_ok, excluded = screen(scan)
+
+def verify_candidate(sym, price):
+    """تحقق من حداثة السعر وصحة الرمز بمقارنة آخر شمعة من Yahoo (مصدر ثانٍ)."""
+    h = demo_hist(sym, price) if demo else fetch_hist(sym)
+    if h is None or h.empty: return False, "تعذر التحقق من حداثة السعر (لا بيانات تاريخية من المصدر الثاني)"
+    ok1, w1 = check_staleness(h.index[-1].date(), NOW.date())
+    if not ok1: return False, w1
+    return check_price_divergence(price, float(h.Close.iloc[-1]))
 
 # مرشحو الشراء
-f = scan[(scan.turnover >= MIN_TURN) & (scan.volx >= MIN_VOLX) & scan.chg.between(.1, MAX_CHG) &
-         scan.RSI.between(45, 68) & (scan.rr >= 1.5) & (scan.price > scan.EMA50) & ~(scan.eps <= 0) &
-         ~(scan.p1m > 30)].sort_values("pre", ascending=False).head(12).copy()
-free_after = free_cash
+f = scan_ok[(scan_ok.turnover >= MIN_TURN) & (scan_ok.volx >= MIN_VOLX) & scan_ok.chg.between(.1, MAX_CHG) &
+            scan_ok.RSI.between(45, 68) & (scan_ok.rr >= 1.5) & (scan_ok.price > scan_ok.EMA50) & (scan_ok.eps > 0) &
+            ~(scan_ok.p1m > 30) & scan_ok.stop.notna()].sort_values("pre", ascending=False).head(12).copy()
+excl_extra = []                                    # (الرمز، الاسم، السبب) لما يُستبعد بعد الفحوص اللاحقة
+if not f.empty and verify_fresh:
+    _keep = []
+    for _i, _r in f.iterrows():
+        _ok, _why = verify_candidate(_r.sym, float(_r.price))
+        if _ok: _keep.append(_i)
+        else: excl_extra.append((_r.sym, _r["name"], _why))
+    f = f.loc[_keep].copy()
 if not f.empty:
     nn = [news(n) for n in f["name"]]
     f["news"], f["headline"] = [x[0] for x in nn], [x[1] for x in nn]
     f["s_news"] = f.news.map({"إيجابي": 15, "محايد": 8, "غير معروف": 7, "سلبي": 0})
     f["total"] = (f.pre + f.s_news).round(0)
+    for _, _r in f[f.news == "سلبي"].iterrows(): excl_extra.append((_r.sym, _r["name"], "أخبار سلبية"))
     f = f[f.news != "سلبي"].sort_values("total", ascending=False).head(5).copy()
+f["coupon_unchecked"] = False
 if not f.empty:
-    risk_budget = cash * risk_pct / 100 * size_mult
-    c1 = cost_pct / 100
-    held_cost = {}
-    for x in st.session_state.port:
-        try: held_cost[x["sym"]] = held_cost.get(x["sym"], 0.0) + float(x["qty"]) * float(x["avg"])
-        except Exception: pass
-    f["lps"] = (f.price - f.stop) + f.price * c1 * 2
-    remaining = free_cash                          # الكاش الحر يتوزع بالترتيب على التوصيات
-    qs, notes = [], []
-    for _, r_ in f.iterrows():
-        q_risk = risk_budget / r_.lps if r_.lps > 0 else 0.0
-        q_cap = max(cash * .2 - held_cost.get(r_.sym, 0.0), 0.0) / r_.price      # حد 20% للسهم الواحد
-        q_cash = max(remaining, 0.0) / (r_.price * (1 + c1))                      # الكاش الحر شامل عمولة الشراء
-        lim = min(q_risk, q_cap, q_cash)
-        q = int(max(lim, 0))
-        remaining -= q * r_.price * (1 + c1)
-        if q == 0:
-            nt = ("لا يكفي الكاش الحر لشراء سهم" if q_cash < 1 else
-                  "تجاوز حد 20% للسهم الواحد" if q_cap < 1 else "حجم المخاطرة المسموح أقل من سهم واحد")
-        elif lim == q_cash and q_cash < min(q_risk, q_cap): nt = "الكمية محدودة بالكاش الحر المتاح"
-        elif lim == q_cap and q_cap < q_risk: nt = "الكمية محدودة بحد 20% للسهم"
-        else: nt = ""
-        qs.append(q); notes.append(nt)
-    f["qty"], f["note"] = qs, notes
-    f["cost"] = (f.qty * f.price).round(0)
-    f["max_loss"] = (f.qty * f.lps).round(0)
-    free_after = max(remaining, 0.0)
-early = scan[(scan.turnover >= 2.5) & (scan.volx >= 1.3) & scan.chg.between(-.5, 1.8) & (scan.cstr >= .6) &
-             scan.RSI.between(40, 62) & (scan.pre >= 50)].sort_values("volx", ascending=False).head(5)
+    _keep = []
+    for _i, _r in f.iterrows():
+        _flag, _hl = coupon_alert(_r["name"])
+        if _flag: excl_extra.append((_r.sym, _r["name"], "نهاية حق كوبون خلال آخر يومين: قد يهبط السعر عند الفتح"))
+        else:
+            _keep.append(_i)
+            if _flag is None: f.at[_i, "coupon_unchecked"] = True
+    f = f.loc[_keep].copy()
+
+# ---- حجم الصفقات: تخصيص تسلسلي يحترم كل الحدود معًا (مخاطرة الصفقة، سقف المخاطر الكلي، الاستثمار، السهم الواحد، السيولة) ----
+limits = RiskLimits(**RL, size_mult=size_mult)
+prices = {r_.sym: float(r_.price) for r_ in mkt_all.itertuples()}
+atrs = {r_.sym: float(r_.atr) for r_ in mkt_all.itertuples()}
+free_after = free_cash
+f["qty"], f["note"], f["cost"], f["max_loss"] = 0, "", 0.0, 0.0
+if not f.empty:
+    _cands = [dict(sym=r_.sym, entry_limit=float(r_.entry_limit), stop=float(r_.stop), adv_shares=float(r_.avgvol))
+              for r_ in f.itertuples()]
+    _plan = plan_orders(_cands, POS, acct, prices, atrs, fees, limits)
+    f["qty"] = [p_["qty"] for p_ in _plan]; f["note"] = [p_["note"] for p_ in _plan]
+    f["cost"] = [round(p_["cost"]) for p_ in _plan]; f["max_loss"] = [round(p_["risk"]) for p_ in _plan]
+    free_after = max(free_cash - sum(p_["cost"] for p_ in _plan), 0.0)
+excl_all = pd.concat([excluded, pd.DataFrame(excl_extra, columns=["sym", "name", "reason"])], ignore_index=True)
+early = scan_ok[(scan_ok.turnover >= 2.5) & (scan_ok.volx >= 1.3) & scan_ok.chg.between(-.5, 1.8) & (scan_ok.cstr >= .6) &
+                scan_ok.RSI.between(40, 62) & (scan_ok.pre >= 50)].sort_values("volx", ascending=False).head(5)
 caution = mkt[(mkt.RSI > 75) | (mkt.p1m > 30) | (mkt.de > 3) | ((mkt.eps <= 0) & (mkt.volx > 2))].head(5)
 sells = mkt[((mkt.volx >= 1.5) & (mkt.cstr <= .35) & (mkt.macd < mkt.macds)) | (mkt.RSI > 78)].head(5)
 
 entry_day = next_td(NOW.date(), 1)
 
+excl_all["reason"] = excl_all["reason"].astype(str)
+
 # ---------------- رسالة المستشار المالي (فوق التبويبات) ----------------
+def pos_levels(it, r):
+    """وقف/هدف المركز: المحفوظان عند الدخول، وإلا مشتقان من ATR الحالي (مع علامة). None لو لا ATR."""
+    atr = float(r.atr) if pd.notna(r.atr) else None
+    stop, tgt, derived = it.get("stop"), it.get("t1"), False
+    if not stop and atr: stop, derived = round(it["avg"] - 1.5 * atr, 2), True
+    if not tgt and atr: tgt, derived = round(it["avg"] + 2.5 * atr, 2), True
+    return stop, tgt, derived
+
 adv_sells, adv_holds, adv_miss = [], [], []
-for _it in st.session_state.port:                     # نفس معادلات تاب المحفظة بالظبط
+for _it in POS:
     _m = mkt_all[mkt_all.sym == _it["sym"]]
     if _m.empty: adv_miss.append(_it["sym"]); continue
     _r = _m.iloc[0]; _px, _avg, _q = float(_r.price), float(_it["avg"]), int(_it["qty"])
-    _stop = round(_avg - 1.5 * _r.atr, 2); _tgt = round(_avg + 2.5 * _r.atr, 2)
-    _net = _px * _q * (1 - cost_pct / 100) - _avg * _q * (1 + cost_pct / 100)
-    _info = dict(sym=_it["sym"], px=_px, stop=_stop, tgt=_tgt, net=_net, elig=next_td(safe_date(_it["date"]), 2),
+    _stop, _tgt, _der = pos_levels(_it, _r)
+    if not _stop or not _tgt: adv_miss.append(f"{_it['sym']} (ATR غير متاح لحساب الوقف)"); continue
+    _info = dict(sym=_it["sym"], px=_px, stop=_stop, tgt=_tgt, net=unrealized_net(_it, _px, fees), elig=elig_date(_it),
                  prog=((_px - _avg) / (_tgt - _avg) * 100) if _tgt > _avg else 0.0)
     if _px <= _stop: _info["why"] = "stop"; adv_sells.append(_info)
     elif _px >= _tgt or _r.RSI >= 73: _info["why"] = "target" if _px >= _tgt else "hot"; adv_sells.append(_info)
     else: adv_holds.append(_info)
 
-adv_pick, adv_skipped, adv_unchecked, adv_q = None, [], False, 0
-if not f.empty:
-    _held_syms = {x["sym"] for x in st.session_state.port}
-    for _, _cand in f.iterrows():                      # f مرتبة بالتقييم الكلي من الأعلى
-        if _cand.sym in _held_syms: continue
-        _qr = (cash * risk_pct / 100 * size_mult) / _cand.lps if _cand.lps > 0 else 0.0
-        _qc = max(cash * .2 - held_cost.get(_cand.sym, 0.0), 0.0) / _cand.price
-        _qk = free_cash / (_cand.price * (1 + cost_pct / 100))
-        _qq = int(max(min(_qr, _qc, _qk), 0))
-        if _qq < 1: continue
-        _flag, _hl = coupon_alert(_cand["name"])
-        if _flag: adv_skipped.append((_cand.sym, _cand["name"])); continue
-        if _flag is None: adv_unchecked = True
-        adv_pick, adv_q = _cand, _qq
-        break
+adv_pick, adv_q = None, 0
+_held_syms = {x["sym"] for x in POS}
+for _, _cand in f.iterrows():                      # f مرتبة بالتقييم، والكميات محسوبة من نفس خطة المخاطر
+    if _cand.sym in _held_syms or int(_cand.qty) < 1: continue
+    adv_pick, adv_q = _cand, int(_cand.qty); break
 
 with st.container(border=True):
     st.subheader("🎙️ رسالة مستشارك المالي لك الآن")
@@ -593,7 +633,7 @@ with st.container(border=True):
         st.success(_flash)
 
     st.markdown("**أولاً: بخصوص الأسهم التي تملكها حالياً**")
-    if not st.session_state.port:
+    if not POS:
         st.write("ليس عندك أسهم مفتوحة حالياً، فلا يوجد ما تبيعه الآن.")
     elif adv_sells:
         for _s in adv_sells:
@@ -604,7 +644,7 @@ with st.container(border=True):
             else:
                 _why = "السهم ارتفع كتير وبقى متشبع شراء وممكن يتراجع، والأفضل تأمّن مكسبك"
             _t2 = (f" (أقرب بيع عادي T+2 يوم {_s['elig']:%d-%m}، ولو شركتك لا توفر بيع أسرع استنى لهذا اليوم)"
-                   if _s["elig"] > NOW.date() else "")
+                   if _s["elig"] and _s["elig"] > NOW.date() else "")
             st.error(f"تحرك فوراً: بع سهم ({_s['sym']}) الآن عند سعر ({_s['px']:.2f}) جنيه لأن {_why}. "
                      f"النتيجة الصافية تقريباً {_s['net']:+,.0f} جنيه.{_t2}")
         if adv_holds: st.caption("باقي أسهمك آمنة حالياً: احتفظ بها.")
@@ -616,34 +656,41 @@ with st.container(border=True):
         else:
             st.success(f"اطمئن: احتفظ بأسهمك الحالية، كلها فوق خط الأمان. أقواها سهم ({_best['sym']}) وهدفه ({_best['tgt']} جنيه).")
     else:
-        st.info("لا توجد بيانات سوق حالية لأسهم محفظتك، راجعها من تاب المحفظة.")
-    if adv_miss: st.caption("أسهم بدون بيانات سوق الآن: " + "، ".join(adv_miss))
+        st.info("لا توجد بيانات سوق كافية لأسهم محفظتك، راجعها من تاب المحفظة.")
+    if adv_miss: st.caption("أسهم بدون بيانات كافية الآن: " + "، ".join(adv_miss))
 
     st.markdown("**ثانياً: أفضل فرصة شراء جديدة لك الآن**")
     if adv_pick is None:
         if f.empty:
-            st.info("لا توجد فرصة تستوفي شروط الأمان اليوم. نصيحتي: احتفظ بالكاش وانتظر، الصبر أحسن من صفقة ضعيفة.")
+            st.info("لا توجد فرصة شراء حالياً تستوفي شروط الأمان وجودة البيانات. القرار: احتفظ بالكاش وانتظر، الصبر أحسن من صفقة ضعيفة.")
         else:
-            st.info("لا توجد فرصة مناسبة لك الآن: إما الكاش الحر لا يكفي، أو الأسهم المرشحة عندك بالفعل، أو عليها كوبون قريب.")
+            st.info("لا توجد فرصة مناسبة لك الآن: الحدود (الكاش المتاح أو سقف المخاطر أو سقف السهم) لا تسمح بشراء سهم واحد، أو الأسهم المرشحة عندك بالفعل.")
     else:
         _ca, _cb = st.columns([3, 1])
         with _ca:
-            st.success(f"أنصحك بشراء {adv_q} سهم من شركة ({adv_pick['name']} - {adv_pick.sym}) بسعر لا يزيد عن "
-                       f"({adv_pick.price * 1.02:.2f}) جنيه. هدفك الأول للبيع هو ({adv_pick.t1}) جنيه، "
+            st.success(f"أنصحك بدراسة شراء {adv_q} سهم من شركة ({adv_pick['name']} - {adv_pick.sym}) بسعر لا يزيد عن "
+                       f"({adv_pick.entry_limit:.2f}) جنيه. هدفك الأول للبيع هو ({adv_pick.t1}) جنيه، "
                        f"وخط الأمان (وقف الخسارة) هو ({adv_pick.stop}) جنيه.")
-            st.caption(f"اخترته لأنه الأعلى تقييماً ({adv_pick.total:.0f}/100) بين الفرص الآمنة. التكلفة التقريبية "
-                       f"{adv_q * adv_pick.price:,.0f} ج، وأقصى خسارة متوقعة {adv_q * adv_pick.lps:,.0f} ج شاملة التكاليف.")
+            st.caption(f"اخترته لأنه الأعلى تقييماً ({adv_pick.total:.0f}/100) بين الفرص التي اجتازت فحص جودة البيانات. "
+                       f"أقصى تكلفة {adv_pick.cost:,.0f} ج شاملة الرسوم، وأقصى خسارة متوقعة {adv_pick.max_loss:,.0f} ج شاملة التكاليف.")
+            if adv_pick.note: st.caption(f"تنبيه الحجم: {adv_pick.note}")
         with _cb:
-            st.markdown("**ثالثاً: تنفيذ فوري**")
-            if st.button("اشتريت السهم ده ✅", key=f"adv_buy_{adv_pick.sym}", type="primary"):
-                _pm = add_to_port(adv_pick.sym, adv_q, float(adv_pick.price))
-                st.session_state.adv_msg = (f"تمت إضافة {adv_q} سهم من {adv_pick.sym} إلى محفظتك بسعر دخول "
-                                            f"{float(adv_pick.price):.2f} جنيه. " + (_pm or ""))
-                st.rerun()
-            st.caption("يضيف السهم لمحفظتك بالكمية وسعر الدخول المقترحين.")
-    for _sy, _nm in adv_skipped:
-        st.caption(f"تم استبعاد {_sy} ({_nm}) لأن في أخباره آخر يومين نهاية حق كوبون، وممكن يهبط السعر عند الفتح.")
-    if adv_pick is not None and adv_unchecked:
+            st.markdown("**ثالثاً: سجّل ما نفّذته فعلاً**")
+            with st.form(f"adv_buy_{adv_pick.sym}"):
+                _ep = st.number_input("سعر التنفيذ الفعلي", 0.01, value=float(adv_pick.price), step=0.01)
+                _eq = st.number_input("الكمية المنفذة", 1, adv_q, adv_q, 1)
+                if st.form_submit_button("سجّلت التنفيذ ✅", type="primary"):
+                    st.session_state[PK] = buy(POS, adv_pick.sym, int(_eq), float(_ep), NOW.date(), fees,
+                                               adv_pick.stop, adv_pick.t1, adv_pick.t2)
+                    _ok, _pm = persist("port")
+                    _warn = " ⚠️ سعر التنفيذ أعلى من حد الدخول، فالمخاطرة الفعلية أعلى من المحسوبة." if _ep > adv_pick.entry_limit else ""
+                    st.session_state.adv_msg = (f"تم تسجيل {int(_eq)} سهم من {adv_pick.sym} بسعر {float(_ep):.2f} جنيه. " + _pm + _warn
+                                                if _ok else _pm)
+                    st.rerun()
+            st.caption("يسجل تنفيذك الفعلي (سعر وكمية) مع الوقف والأهداف المحسوبة وقت التوصية.")
+    for _, _x in excl_all[excl_all.reason.str.contains("كوبون", na=False)].iterrows():
+        st.caption(f"تم استبعاد {_x.sym} ({_x['name']}) لأن في أخباره آخر يومين نهاية حق كوبون، وممكن يهبط السعر عند الفتح.")
+    if adv_pick is not None and adv_pick.coupon_unchecked:
         st.caption("تعذر فحص أخبار الكوبون (مكتبة feedparser غير متاحة)، راجع إفصاحات الشركة قبل الشراء.")
     st.caption("رأي استرشادي مبني على قواعد النظام وليس نصيحة مالية. القرار والتنفيذ ليك.")
 t_tab, p_tab, c_tab, y_tab, h_tab, n_tab = st.tabs(["التوصيات", "محفظتي", "الشارت",
@@ -651,7 +698,7 @@ t_tab, p_tab, c_tab, y_tab, h_tab, n_tab = st.tabs(["التوصيات", "محف�
 
 with t_tab:
     st.subheader("أفضل 5 للشراء")
-    st.caption(f"الكاش الحر المتاح للصفقات الجديدة: {free_cash:,.0f} ج (رأس المال {cash:,.0f} - تكلفة الأسهم المفتوحة {invested:,.0f})")
+    st.caption(f"الكاش المتاح للصفقات الجديدة: {free_cash:,.0f} ج (حقوق الملكية {equity:,.0f} - مستثمر {invested:,.0f} - احتياطي {reserve:,.0f}، وبسقف استثمار {max_inv_pct:.0f}%)")
     if f.empty:
         st.success("لا توجد فرصة تستوفي الشروط الآن. الأفضل: الاحتفاظ بالكاش والانتظار.")
     else:
@@ -663,12 +710,12 @@ with t_tab:
                 with k1:
                     st.markdown("**💰 سعر الشراء والحد الأقصى**")
                     st.write(f"سعر الإشارة: {r.price:.2f} ج")
-                    st.write(f"الحد الأقصى للدخول: {r.price*1.02:.2f} ج")
+                    st.write(f"الحد الأقصى للدخول: {r.entry_limit:.2f} ج")
                     st.caption(f"الدخول الفعلي بفتح {entry_day:%d-%m}، لا تدخل لو فتح أعلى من هذا الحد.")
                 with k2:
                     st.markdown("**📦 الكمية الآمنة والتكلفة**")
                     st.write(f"الكمية: {r.qty} سهم")
-                    st.write(f"التكلفة: {r.cost:,.0f} ج")
+                    st.write(f"أقصى تكلفة شاملة الرسوم: {r.cost:,.0f} ج")
                 with k3:
                     st.markdown("**🎯 الهدف الأول والثاني (المكسب)**")
                     st.write(f"الهدف الأول: {r.t1} ج (+{(r.t1 / r.price - 1) * 100:.1f}%)")
@@ -684,12 +731,19 @@ with t_tab:
                 st.caption(f"خبر: {r.news} {('- ' + r.headline) if r.headline else ''}")
         st.caption(f"الكاش الحر المتبقي لو نفّذت الكميات المقترحة: {free_after:,.0f} ج")
         if st.button("تثبيت التوصيات في السجل"):
-            ex = {(x["date"], x["sym"]) for x in st.session_state.recs}
+            ex = {(x["date"], x["sym"]) for x in st.session_state[RK]}
             for _, r in f.iterrows():
                 if (f"{NOW:%Y-%m-%d}", r.sym) not in ex:
-                    st.session_state.recs.append(dict(date=f"{NOW:%Y-%m-%d}", sym=r.sym, entry=float(r.price),
+                    st.session_state[RK].append(dict(date=f"{NOW:%Y-%m-%d}", sym=r.sym, entry=float(r.price),
                         stop=float(r.stop), t1=float(r.t1), t2=float(r.t2), score=float(r.total)))
-            _m = persist("recs"); st.success("اتثبتت " + _m)
+            st.session_state[RK] = RECS
+            _ok, _m = persist("recs"); (st.success if _ok else st.error)(("اتثبتت " if _ok else "") + _m)
+    with st.expander(f"الأسهم المستبعدة وأسباب الاستبعاد ({len(excl_all)})"):
+        if excl_all.empty: st.write("لا يوجد.")
+        else:
+            st.dataframe(excl_all.rename(columns={"sym": "الرمز", "name": "الاسم", "reason": "سبب الاستبعاد"}), hide_index=True)
+        st.caption(f"يشمل الأسهم التي اجتازت السيولة (>= {MIN_LIQ_EGP:,} ج يوميًا) وفلتر الشريعة لو مفعّل. الأسهم الأقل سيولة لا تُعرض.")
+        if not verify_fresh: st.warning("التحقق من حداثة السعر بمصدر ثانٍ متوقف: أسعار التوصيات غير مؤكدة.")
     c1_, c2_ = st.columns(2)
     cols = {"sym": "الرمز", "price": "السعر", "volx": "مضاعف السيولة", "RSI": "RSI", "pre": "التقييم (بدون أخبار /85)"}
     with c1_:
@@ -710,11 +764,11 @@ with t_tab:
         else:
             st.write("لا يوجد")
         st.subheader("النصايح الذهبية اليوم")
-        tips = [f"أقصى خسارة في الصفقة الواحدة: {cash*risk_pct/100*size_mult:,.0f} ج. لو وصل الوقف اخرج بدون تردد.",
+        tips = [f"أقصى خسارة في الصفقة الواحدة: {equity*risk_pct/100*size_mult:,.0f} ج (وسقف المخاطر المفتوحة للمحفظة {equity*max_open_pct/100:,.0f} ج). لو وصل الوقف اخرج بدون تردد.",
                 "لا تدخل لو السهم فتح بفجوة أعلى من سعر الإشارة، ولا تطارد سهم طلع كتير.",
-                "لا تستثمر أكتر من 80% من رأس مالك، ولا أكتر من 20% في سهم واحد.",
-                f"الكاش الحر الفعلي {free_cash:,.0f} ج: الكميات المقترحة محسوبة منه مش من رأس المال الكلي."]
-        if invested > cash * .8: tips.append("تحذير: الأسهم المفتوحة تجاوزت 80% من رأس المال. الأفضل عدم زيادة المخاطرة.")
+                f"لا تستثمر أكتر من {max_inv_pct:.0f}% من رأس مالك، ولا أكتر من {max_single_pct:.0f}% في سهم واحد.",
+                f"الكاش المتاح فعليًا {free_cash:,.0f} ج: الكميات المقترحة محسوبة منه مش من رأس المال الكلي."]
+        if acct["over_cap"]: tips.append(f"تحذير: الأسهم المفتوحة تجاوزت {max_inv_pct:.0f}% من رأس المال. الأفضل عدم زيادة المخاطرة.")
         if size_mult < 1: tips.append("السوق ضعيف: الأحجام متخفضة للنص. الصبر أحسن.")
         if f.empty: tips.insert(0, "مفيش فرصة نظيفة اليوم: الكاش مركز.")
         for t in tips: st.write("• " + t)
@@ -722,7 +776,7 @@ with t_tab:
     # ------------- بناء خطة واستراتيجية الاستثمار اليومية -------------
     st.markdown("---")
     st.subheader("بناء خطة واستراتيجية الاستثمار اليومية")
-    st.caption(f"مبنية على الكاش الحر ({free_cash:,.0f} ج) وأسلوب التداول المختار ({mode}) وأفضل 3 أسهم اليوم.")
+    st.caption(f"مبنية على الكاش المتاح ({free_cash:,.0f} ج) وأسلوب التداول المختار ({mode}) وأفضل 3 أسهم اليوم.")
     if f.empty:
         st.info("لا توجد فرصة تستوفي الشروط اليوم، فلا توجد خطة شراء. الأفضل الاحتفاظ بالكاش والانتظار.")
     else:
@@ -730,7 +784,7 @@ with t_tab:
         if plan.empty:
             st.warning("الكاش الحر أو حدود المخاطرة لا تسمح بشراء سهم واحد من التوصيات الحالية. زد رأس المال أو قلل الأسهم المفتوحة.")
         else:
-            plan_cash_left = free_cash - float((plan.qty * plan.price * (1 + cost_pct / 100)).sum())
+            plan_cash_left = free_cash - float(plan.cost.sum())
             for k_, (_, p_) in enumerate(plan.iterrows(), 1):
                 q_p = int(p_.qty); amt = q_p * float(p_.price); half = q_p // 2; rest = q_p - half
                 with st.container(border=True):
@@ -738,7 +792,7 @@ with t_tab:
                     st.markdown(f"**اليوم يمكنك استثمار مبلغ ({amt:,.0f} جنيه) لشراء ({q_p} سهم) في شركة ({p_['name']})**")
                     st.markdown("**خطة التنفيذ خطوة بخطوة:**")
                     st.write(f"1) الشراء: ادخل بفتح جلسة {entry_day:%d-%m} بسعر قريب من {p_.price:.2f} جنيه، "
-                             f"ولا تشتري لو فتح السهم أعلى من {p_.price*1.02:.2f} جنيه.")
+                             f"ولا تشتري لو فتح السهم أعلى من {p_.entry_limit:.2f} جنيه.")
                     st.write(f"2) وقف الخسارة المبدئي: {p_.stop} جنيه. لو كسره السهم اخرج من كامل الكمية بدون تردد "
                              f"(أقصى خسارة متوقعة {p_.max_loss:,.0f} جنيه شاملة التكاليف).")
                     if half >= 1:
@@ -756,57 +810,93 @@ with t_tab:
             st.caption("الخطة استرشادية مبنية على قواعد النظام (ATR والسيولة) وليست نصيحة مالية. القرار والتنفيذ ليك.")
 
 with p_tab:
-    m1, m2, m3 = st.columns(3)
-    m1.metric("رأس المال", f"{cash:,.0f} ج"); m2.metric("المستثمر (تكلفة)", f"{invested:,.0f} ج")
-    m3.metric("الكاش الحر", f"{free_cash:,.0f} ج")
+    for _lvl, _msg in st.session_state.get(f"load_msgs_{MODE}", []): getattr(st, _lvl)(_msg)
+    for _kind, _fname in FILES.items():
+        if st.session_state.get(f"blocked_{_kind}") and st.button(f"ابدأ ملفًا جديدًا لـ {_fname} (النسخة التالفة محفوظة جانبًا)", key=f"unblock_{_kind}"):
+            st.session_state[f"blocked_{_kind}"] = False; st.rerun()
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("حقوق الملكية", f"{equity:,.0f} ج"); m2.metric("المستثمر (تكلفة شاملة الرسوم)", f"{invested:,.0f} ج")
+    m3.metric("الكاش المتاح للاستثمار", f"{free_cash:,.0f} ج"); m4.metric("صافي الربح/الخسارة المحقق", f"{acct['realized']:+,.0f} ج")
     with st.form("add", clear_on_submit=True):
         a, b, c, d_ = st.columns(4)
         s_ = a.text_input("الرمز").upper().strip(); pr = b.number_input("سعر الشراء", 0.01, value=10.0, step=.1)
         q_ = c.number_input("الكمية", 1, value=100, step=10); dt = d_.date_input("تاريخ الشراء", NOW.date())
-        if st.form_submit_button("إضافة") and s_:
-            ex = next((x for x in st.session_state.port if x["sym"] == s_), None)
-            if ex:   # متوسط التكلفة
-                tot = ex["qty"] + q_; ex["avg"] = round((ex["avg"] * ex["qty"] + pr * q_) / tot, 4)
-                ex["qty"] = tot; ex["date"] = str(dt)
-            else: st.session_state.port.append(dict(sym=s_, qty=int(q_), avg=float(pr), date=str(dt)))
-            persist("port"); st.rerun()
+        if st.form_submit_button("إضافة شراء") and s_:
+            _mr = mkt_all[mkt_all.sym == s_]
+            st_, t1_, t2_ = None, None, None
+            if not _mr.empty and pd.notna(_mr.iloc[0].atr):    # الوقف والأهداف تُحسب وتُحفظ مرة واحدة عند الدخول
+                try:
+                    _lv = compute_levels(float(pr), float(_mr.iloc[0].atr), _mr.iloc[0].h52, fees)
+                    st_, t1_, t2_ = _lv["stop"], _lv["t1"], _lv["t2"]
+                except ValueError: pass
+            st.session_state[PK] = buy(POS, s_, int(q_), float(pr), dt, fees, st_, t1_, t2_)
+            _ok, _m = persist("port")
+            if _ok: st.rerun()
+            else: st.error(_m)
+    if POS:
+        with st.form("sell", clear_on_submit=True):
+            sa, sb_, sc, sd = st.columns(4)
+            ssym = sa.selectbox("السهم المباع", [p_["sym"] for p_ in POS])
+            sq = sb_.number_input("الكمية المباعة", 1, value=1, step=10)
+            spx = sc.number_input("سعر البيع الفعلي", 0.01, value=10.0, step=.1); sdt = sd.date_input("تاريخ البيع", NOW.date())
+            if st.form_submit_button("تسجيل بيع"):
+                try:
+                    _newp, _tr = sell(POS, ssym, int(sq), float(spx), sdt, fees)
+                except ValueError as _e:
+                    st.error(str(_e))
+                else:
+                    st.session_state[TK] = TRADES + [_tr]; _okt, _mt = persist("trades")
+                    st.session_state[PK] = _newp; _okp, _mp = persist("port")
+                    if _okt and _okp: st.session_state.adv_msg = f"تم تسجيل بيع {_tr['qty']} من {_tr['sym']}: صافي {_tr['net_pnl']:+,.0f} ج"; st.rerun()
+                    else: st.error(f"{_mt} {_mp} — لم يكتمل الحفظ. سجّل هذه الصفقة يدويًا: {json.dumps(_tr, ensure_ascii=False)}")
     rows, alerts, missing = [], [], []
-    for it in st.session_state.port:
+    for it in POS:
         m = mkt_all[mkt_all.sym == it["sym"]]
         if m.empty: missing.append(it["sym"]); continue
-        r = m.iloc[0]; px, avg, q_ = r.price, it["avg"], it["qty"]
-        stop = round(avg - 1.5 * r.atr, 2); tgt = round(avg + 2.5 * r.atr, 2)
-        net = px * q_ * (1 - cost_pct / 100) - avg * q_ * (1 + cost_pct / 100)
-        elig = next_td(safe_date(it["date"]), 2)
-        if px <= stop: dec = "بيع: كسر الوقف"; alerts.append(f"{it['sym']} كسر الوقف {stop}")
+        r = m.iloc[0]; px, avg, q_ = float(r.price), it["avg"], it["qty"]
+        stop, tgt, derived = pos_levels(it, r)
+        net, basis = unrealized_net(it, px, fees), cost_basis(it)
+        if not stop or not tgt:
+            dec = "بيانات ناقصة (لا وقف محفوظ ولا ATR)"
+        elif px <= stop: dec = "بيع: كسر الوقف"; alerts.append(f"{it['sym']} كسر الوقف {stop}")
         elif px >= tgt or r.RSI >= 73: dec = "جني أرباح"; alerts.append(f"{it['sym']} وصل الهدف/تشبع")
         else: dec = "احتفظ"
+        elig = elig_date(it)
         rows.append({"الرمز": it["sym"], "الكمية": q_, "متوسط التكلفة": avg, "السعر": round(px, 2),
-                     "القيمة": round(px * q_), "ربح/خسارة صافي": round(net), "%": round(net / (avg * q_) * 100, 1),
-                     "الوقف": stop, "الهدف": tgt, "القرار": dec,
-                     "أقرب بيع T+2": str(elig) + (" (لسه)" if elig > NOW.date() else "")})
+                     "القيمة": round(px * q_), "ربح/خسارة صافي": round(net), "%": round(net / basis * 100, 1),
+                     "الوقف": stop, "الهدف": tgt, "مصدر المستويات": "مشتق من ATR الحالي" if derived else "محفوظ عند الدخول",
+                     "القرار": dec, "أقرب بيع T+2": (str(elig) + (" (لسه)" if elig > NOW.date() else "")) if elig else "تاريخ شراء غير معروف"})
     for a_ in alerts: st.error(a_)
     if rows:
         st.dataframe(pd.DataFrame(rows), hide_index=True)
         st.caption("البيع قبل T+2 يتطلب آلية T+0/T+1 عند شركتك للسهم المعني. الإجازات الرسمية غير محسوبة.")
     if missing: st.caption("أسهم في محفظتك بدون بيانات سوق حاليًا (تتحسب في الكاش المستثمر): " + "، ".join(missing))
-    st.download_button("تنزيل المحفظة (احفظها، التخزين المؤقت ممكن يضيع)", json.dumps(st.session_state.port, ensure_ascii=False),
-                       "portfolio.json")
+    if TRADES:
+        with st.expander(f"سجل الصفقات المباعة ({len(TRADES)})"): st.dataframe(pd.DataFrame(TRADES), hide_index=True)
+    st.download_button("تنزيل المحفظة (احفظها، التخزين المؤقت ممكن يضيع)", json.dumps(POS, ensure_ascii=False), "portfolio.json")
+    st.download_button("تنزيل سجل الصفقات المباعة", json.dumps(TRADES, ensure_ascii=False), "trades.json")
     up_ = st.file_uploader("استرجاع محفظة", type="json")
     if up_ and st.button("تأكيد الاسترجاع"):
-        try: new_port = clean_port(json.load(up_))
-        except Exception: new_port = None
+        try: new_port, _probs = validate_positions(json.load(up_))
+        except Exception: new_port, _probs = None, []
         if new_port is None: st.error("الملف غير صالح: لازم يكون ملف محفظة بصيغة JSON.")
+        elif not new_port and POS: st.error("الملف المستورد فارغ أو كل صفوفه مرفوضة: لم أستبدل محفظتك حتى لا تُمسح. " + " | ".join(_probs))
         else:
-            st.session_state.port = new_port; persist("port"); st.rerun()
-    if st.button("مسح المحفظة"):
-        st.session_state.port = []; persist("port"); st.rerun()
+            st.session_state[PK] = new_port; _ok, _m = persist("port")
+            if _probs: st.warning(" | ".join(_probs))
+            if _ok: st.rerun()
+            else: st.error(_m)
+    _conf = st.checkbox("أؤكد مسح كل مراكز المحفظة (تُحفظ نسخة احتياطية تلقائيًا)")
+    if st.button("مسح المحفظة", disabled=not _conf):
+        st.session_state[PK] = []; _ok, _m = persist("port")
+        if _ok: st.rerun()
+        else: st.error(_m)
 
 with c_tab:
     if go is None:
         st.warning("مكتبة plotly غير مثبتة. أضف plotly في requirements.txt ثم أعد التشغيل.")
     else:
-        held = [x["sym"] for x in st.session_state.port]
+        held = [x["sym"] for x in st.session_state[PK]]
         opts = list(dict.fromkeys(list(f.sym) + held + sorted(mkt_all.sym.dropna().astype(str).unique())))
         nm = dict(zip(mkt_all.sym, mkt_all["name"]))
         sel = st.selectbox("اختر السهم (التوصيات ثم المحفظة ثم السوق)", opts,
@@ -830,7 +920,7 @@ with c_tab:
                 for lab, val, col, dash in lv:
                     fig.add_hline(y=val, line_color=col, line_dash=dash, line_width=1.5,
                                   annotation_text=f"{lab} {val:.2f}", annotation_position="top left")
-                avg_ = next((x["avg"] for x in st.session_state.port if x["sym"] == sel), None)
+                avg_ = next((x["avg"] for x in st.session_state[PK] if x["sym"] == sel), None)
                 if avg_:
                     fig.add_hline(y=float(avg_), line_color="#ff7f0e", line_dash="dot", line_width=1.5,
                                   annotation_text=f"متوسط تكلفتي {float(avg_):.2f}", annotation_position="bottom left")
@@ -849,7 +939,7 @@ with y_tab:
     if go is None or make_subplots is None:
         st.warning("مكتبة plotly غير مثبتة. أضف plotly في requirements.txt ثم أعد التشغيل.")
     else:
-        y_held = [x["sym"] for x in st.session_state.port]
+        y_held = [x["sym"] for x in st.session_state[PK]]
         y_opts = list(dict.fromkeys(list(f.sym) + y_held + sorted(mkt_all.sym.dropna().astype(str).unique())))
         y_nm = dict(zip(mkt_all.sym, mkt_all["name"]))
         ya, yb, yc = st.columns([3, 2, 2])
@@ -934,12 +1024,13 @@ with y_tab:
                     st.caption("تحليل تاريخي استرشادي من بيانات Yahoo المجانية (معدّلة للتوزيعات والتجزئة) وليس توصية شراء أو بيع.")
 
 with h_tab:
-    st.write(f"عدد التوصيات المسجلة: {len(st.session_state.recs)}")
-    if st.session_state.recs and st.button("قيّم التوصيات السابقة"):
+    st.write(f"عدد التوصيات المسجلة: {len(RECS)}")
+    if RECS and demo: st.info("تقييم التوصيات غير متاح في الوضع التجريبي (رموز وهمية).")
+    elif RECS and st.button("قيّم التوصيات السابقة"):
         out = []
         with st.spinner("جاري التقييم..."):
-            for r in st.session_state.recs:
-                s_, ret = eval_rec(r, cost_pct); out.append({**r, "النتيجة": s_, "صافي %": ret})
+            for r in RECS:
+                _e = eval_rec(r); out.append({**r, "النتيجة": _e["status"], "صافي %": _e["net_pct"]})
         df = pd.DataFrame(out); st.dataframe(df, hide_index=True)
         done = df[df["النتيجة"].isin(["وقف", "هدف1", "انتهت المدة"])]
         if len(done):
@@ -948,15 +1039,19 @@ with h_tab:
             hi = done[done["score"] >= 70]
             if len(hi): st.write(f"التقييم ≥ 70: {len(hi)} صفقة، متوسط {hi['صافي %'].mean():.2f}% (لو مش أحسن من الباقي، يبقى التقييم مش بيفرق)")
         if len(done) < 30: st.warning("أقل من 30 توصية منتهية: النتيجة لسه مش موثوقة.")
-    st.download_button("تنزيل سجل التوصيات (recs_history.json)", json.dumps(st.session_state.recs, ensure_ascii=False),
+    st.download_button("تنزيل سجل التوصيات (recs_history.json)", json.dumps(RECS, ensure_ascii=False),
                        "recs_history.json")
     up_r = st.file_uploader("استرجاع سجل التوصيات", type="json", key="up_recs")
     if up_r and st.button("تأكيد استرجاع السجل"):
-        try: new_recs = clean_recs(json.load(up_r))
-        except Exception: new_recs = None
+        try: new_recs, _rp = clean_recs(json.load(up_r))
+        except Exception: new_recs, _rp = None, []
         if new_recs is None: st.error("الملف غير صالح: لازم يكون ملف سجل توصيات بصيغة JSON.")
+        elif not new_recs and RECS: st.error("الملف المستورد فارغ أو كل صفوفه مرفوضة: لم أستبدل السجل. " + " | ".join(_rp))
         else:
-            st.session_state.recs = new_recs; persist("recs"); st.rerun()
+            st.session_state[RK] = new_recs; _ok, _m = persist("recs")
+            if _rp: st.warning(" | ".join(_rp))
+            if _ok: st.rerun()
+            else: st.error(_m)
 
 with n_tab:
     st.markdown("""
@@ -964,11 +1059,12 @@ with n_tab:
 - تعاملات الأجانب والعرب والمؤسسات والأفراد: مش متاحة. "تجميع مؤسسي" في الكود تقدير من السيولة وقوة الإغلاق فقط.
 - إفصاحات البورصة والرقابة المالية: مش مربوطة. الأخبار من عناوين Google News بكلمات مفتاحية، ودقتها محدودة.
 - لحظي حقيقي: يحتاج مصدر مدفوع.
-- الأساسيات (نمو/ROE) ممكن تبقى ناقصة لبعض الأسهم، وبتتحسب محايدة.
+- الأسهم ذات البيانات الفنية أو المالية الحرجة الناقصة أو غير المنطقية تُستبعد من التوصيات وتظهر في قائمة "المستبعدة" بأسبابها (لا تُعوَّض بقيم محايدة).
+- حداثة السعر تُتحقق بمقارنته بآخر شمعة من Yahoo؛ الإجازات الرسمية غير محسوبة في هذا الفحص.
 - فلتر الشريعة تقريبي ومبني على اسم الشركة والرمز فقط، ولا يفحص نسب الديون أو الإيرادات المحرمة. مش فتوى.
 - السيولة المقبولة: قيمة تداول يومية (السعر × الحجم) لا تقل عن 1,000,000 جنيه.
 - المنطقة الزمنية لو tzdata غير متاحة بتتحول لتوقيت ثابت UTC+2 (ممكن يفرق ساعة صيفًا).
 
-**قبل أي فلوس حقيقية:** شغّل `egx_backtest.py`، وسجّل توصيات 6-8 أسابيع وقيّمها من تاب السجل.
+**قبل أي فلوس حقيقية:** لا يوجد اختبار تاريخي (Backtest) معتمد حتى الآن (سيُبنى في المرحلة الرابعة). لا تعتبر الاستراتيجية مربحة قبل اختبارها؛ سجّل توصيات 6-8 أسابيع وقيّمها من تاب السجل.
 الكود مش بينفذ أي صفقة، والقرار والتنفيذ ليك.
 """)

@@ -1,8 +1,8 @@
-streamlit>=1.30
-pandas>=2.0
-numpy>=1.24
-requests>=2.31
-yfinance>=0.2.40
-feedparser>=6.0.10
-plotly>=5.18
-tzdata
+streamlit
+pandas
+numpy
+requests
+yfinance
+feedparser
+plotly
+pytest
