@@ -12,12 +12,14 @@ from core.data_quality import check_price_divergence, check_staleness, screen
 from core.costs import fees_from_pct
 from core.dates import next_td
 from core.evaluation import evaluate_rec_bars
-from core.learn import CATEGORIES, GLOSSARY, LEARNING_PATH, MISTAKES, explain_pick, search_terms
 from core.levels import compute_levels
 from core.portfolio import (account_summary, buy, cost_basis, parse_date, sell, unrealized_net,
                             validate_positions, validate_trades)
 from core.risk import RiskLimits, plan_orders
 from core.storage import StorageError, load_json, save_json
+from core.settings import DEFAULT_SETTINGS, validate_settings
+from core.transactions import (cash_flow_totals, make_cash_transaction, net_cash_flows,
+                                validate_transactions)
 
 # ---- كل الاستيرادات الاختيارية في الأعلى (لو مكتبة ناقصة التطبيق يكمل بدونها) ----
 try:
@@ -50,6 +52,7 @@ except Exception:
     NOW = datetime.now(CAIRO)
 
 PORT_FILE, REC_FILE, LEGACY_REC_FILE, TRADES_FILE = "portfolio.json", "recs_history.json", "recs.json", "trades.json"
+SETTINGS_FILE, TX_FILE = "settings.json", "transactions.json"
 FILES = {"port": PORT_FILE, "recs": REC_FILE, "trades": TRADES_FILE}
 MIN_LIQ_EGP = 1_000_000          # الحد الأدنى لقيمة التداول اليومية بالجنيه (السعر × الحجم)
 
@@ -241,26 +244,89 @@ if PK not in st.session_state:
         st.session_state.gh_msg = sync_down()
 POS, RECS, TRADES = st.session_state[PK], st.session_state[RK], st.session_state[TK]
 
+# إعدادات وسجل حركات مستقلان لكل وضع؛ Demo لا يقرأ أو يكتب ملفات Real.
+SETK, TXK = f"settings_{MODE}", f"transactions_{MODE}"
+if SETK not in st.session_state:
+    _settings = dict(DEFAULT_SETTINGS)
+    if MODE == "real":
+        _sr = load_json(SETTINGS_FILE, DEFAULT_SETTINGS)
+        if _sr.ok:
+            try: _settings = validate_settings(_sr.data)
+            except Exception as _e: st.session_state.setdefault(f"load_msgs_{MODE}", []).append(("warning", f"الإعدادات غير صالحة واستخدمت الافتراضي: {_e}"))
+        else:
+            st.session_state[f"blocked_{SETK}"] = True
+            st.session_state.setdefault(f"load_msgs_{MODE}", []).append(("error", _sr.error))
+    st.session_state[SETK] = _settings
+if TXK not in st.session_state:
+    _tx = []
+    if MODE == "real":
+        _tr = load_json(TX_FILE, [])
+        if _tr.ok:
+            _clean_tx, _tx_probs = validate_transactions(_tr.data)
+            if _clean_tx is None:
+                st.session_state[f"blocked_{TXK}"] = True
+                st.session_state.setdefault(f"load_msgs_{MODE}", []).append(("error", "سجل العمليات غير صالح؛ لم يتم استبداله."))
+            else:
+                _tx = _clean_tx
+                for _problem in _tx_probs: st.session_state.setdefault(f"load_msgs_{MODE}", []).append(("warning", _problem))
+        else:
+            st.session_state[f"blocked_{TXK}"] = True
+            st.session_state.setdefault(f"load_msgs_{MODE}", []).append(("error", _tr.error))
+    st.session_state[TXK] = _tx
+
+def persist_transactions():
+    if MODE != "real": return True, "(وضع تجريبي: السجل مؤقت)"
+    if st.session_state.get(f"blocked_{TXK}"):
+        return False, "الحفظ متوقف لأن سجل العمليات الأصلي تالف؛ استرجعه أو ابدأ سجلًا جديدًا بعد حفظ النسخة الجانبية."
+    try:
+        save_json(TX_FILE, st.session_state[TXK])
+        return True, ""
+    except StorageError as exc:
+        return False, str(exc)
+
 sb.header("إدارة المخاطر")
-cash = sb.number_input("إجمالي الأموال المودعة (جنيه)", 1000, 500_000_000, 30000, 1000,
-                       help="عدّله عند الإيداع أو السحب. صافي الربح/الخسارة المحقق من البيع يُضاف تلقائيًا.")
-reserve = sb.number_input("احتياطي نقدي لا يُستثمر (جنيه)", 0, 500_000_000, 0, 1000)
-cost_pct = sb.number_input("تكلفة الاتجاه الواحد % (عمولة + رسوم + دمغة)", 0.0, 2.0, 0.35, 0.05,
-                           help="راجع شركة السمسرة (القيمة الافتراضية تقدير غير موثّق). التكلفة بتتحسب مرتين (شراء وبيع).")
+_settings = st.session_state[SETK]
+cash = sb.number_input("رأس المال الأساسي (جنيه)", 1000, 500_000_000, float(_settings["initial_capital"]), 1000, key=f"initial_capital_{MODE}",
+                       help="رأس المال عند بدء الحساب. سجّل أي إيداع أو سحب من قسم المحفظة بدل تعديل هذا الرقم.")
+reserve = sb.number_input("احتياطي نقدي لا يُستثمر (جنيه)", 0, 500_000_000, float(_settings["cash_reserve"]), 1000, key=f"cash_reserve_{MODE}")
+cost_pct = sb.number_input("تكلفة الاتجاه الواحد % (عمولة + رسوم + دمغة)", 0.0, 2.0, float(_settings["one_way_cost_pct"]), 0.05, key=f"one_way_cost_pct_{MODE}",
+                           help="راجع شركة السمسرة. القيمة الافتراضية 0.35% تقديرية وغير موثقة؛ لا تعتبرها تعريفة مؤكدة.")
 with sb.expander("حدود رأس المال والمخاطر (قابلة للتعديل)"):
-    risk_pct = st.number_input("مخاطرة الصفقة % من رأس المال", 0.1, 3.0, 0.5, 0.1)
-    max_open_pct = st.number_input("سقف المخاطر المفتوحة للمحفظة %", 0.5, 10.0, 2.0, 0.5)
-    max_inv_pct = st.number_input("أقصى نسبة استثمار من رأس المال %", 10.0, 100.0, 80.0, 5.0)
-    max_single_pct = st.number_input("أقصى نسبة في سهم واحد %", 5.0, 100.0, 20.0, 5.0)
-mode = sb.select_slider("الأسلوب", ["متحفظ", "متوازن", "مضارب"], "متوازن")
+    risk_pct = st.number_input("مخاطرة الصفقة % من رأس المال", 0.1, 3.0, float(_settings["risk_per_trade_pct"]), 0.1, key=f"risk_per_trade_pct_{MODE}")
+    max_open_pct = st.number_input("سقف المخاطر المفتوحة للمحفظة %", 0.5, 10.0, float(_settings["max_open_risk_pct"]), 0.5, key=f"max_open_risk_pct_{MODE}")
+    max_inv_pct = st.number_input("أقصى نسبة استثمار من رأس المال %", 10.0, 100.0, float(_settings["max_invested_pct"]), 5.0, key=f"max_invested_pct_{MODE}")
+    max_single_pct = st.number_input("أقصى نسبة في سهم واحد %", 5.0, 100.0, float(_settings["max_single_pct"]), 5.0, key=f"max_single_pct_{MODE}")
+mode = sb.select_slider("الأسلوب", ["متحفظ", "متوازن", "مضارب"], value=_settings["strategy_mode"], key=f"strategy_mode_{MODE}")
 MIN_TURN, MAX_CHG, MIN_VOLX = {"متحفظ": (10, 4, 1.5), "متوازن": (4, 5.5, 1.5), "مضارب": (2.5, 8, 2.0)}[mode]
-sharia = sb.checkbox("استبعاد البنوك والتمويل والخدمات المالية (تقريبي، مش فتوى)", False,
+sharia = sb.checkbox("استبعاد البنوك والتمويل والخدمات المالية (تقريبي، مش فتوى)", value=_settings["sharia_filter"], key=f"sharia_filter_{MODE}",
                      help="يستبعد: البنوك، التأمين، التمويل، الخدمات المالية غير المصرفية والوساطة، الدفع الإلكتروني، "
                           "التأجير التمويلي (هيرميس، بلتون، سي آي كابيتال، فوري، إي فاينانس، راية القابضة، كاتليست...). "
                           "مبني على الاسم والرمز فقط، ولا يفحص نسب الديون والفوائد.")
-verify_fresh = sb.checkbox("التحقق من حداثة السعر بمصدر ثانٍ (Yahoo) قبل أي توصية", True,
+verify_fresh = sb.checkbox("التحقق من حداثة السعر بمصدر ثانٍ (Yahoo) قبل أي توصية", value=_settings["verify_fresh"], key=f"verify_fresh_{MODE}",
                            help="يستبعد السهم لو آخر بيانات قديمة أو السعر يختلف كثيرًا عن المصدر الثاني. إيقافه يعني توصيات بسعر غير مؤكد.")
 
+_current_settings = validate_settings({
+    "initial_capital": cash, "cash_reserve": reserve, "one_way_cost_pct": cost_pct,
+    "risk_per_trade_pct": risk_pct, "max_open_risk_pct": max_open_pct,
+    "max_invested_pct": max_inv_pct, "max_single_pct": max_single_pct,
+    "strategy_mode": mode, "sharia_filter": sharia, "verify_fresh": verify_fresh,
+})
+if _current_settings != st.session_state[SETK]:
+    st.session_state[SETK] = _current_settings
+    if MODE == "real":
+        if st.session_state.get(f"blocked_{SETK}"):
+            sb.warning("ملف الإعدادات الأصلي تالف؛ لم أكتب فوقه. استخدم زر إنشاء إعدادات جديدة بعد الاحتفاظ بالنسخة الجانبية.")
+        else:
+            try: save_json(SETTINGS_FILE, _current_settings)
+            except StorageError as _e: sb.error(str(_e))
+if MODE == "real" and st.session_state.get(f"blocked_{SETK}"):
+    if sb.button("إنشاء ملف إعدادات جديد (بعد حفظ النسخة التالفة)"):
+        st.session_state[f"blocked_{SETK}"] = False
+        try: save_json(SETTINGS_FILE, st.session_state[SETK])
+        except StorageError as _e: sb.error(str(_e))
+
+_cash_flow = cash_flow_totals(st.session_state[TXK])
+capital_total = float(cash) + net_cash_flows(st.session_state[TXK])
 fees = fees_from_pct(cost_pct)
 try:
     RL = dict(risk_per_trade_pct=risk_pct, max_open_risk_pct=max_open_pct, max_invested_pct=max_inv_pct,
@@ -268,10 +334,10 @@ try:
     RiskLimits(**RL)
 except ValueError as _e:
     sb.error(str(_e)); st.stop()
-acct = account_summary(cash, POS, TRADES, reserve, max_inv_pct)
+acct = account_summary(capital_total, POS, TRADES, reserve, max_inv_pct)
 equity, invested, free_cash = acct["equity"], acct["invested"], acct["deployable"]
 sb.metric("الكاش المتاح للاستثمار", f"{free_cash:,.0f} ج")
-sb.caption(f"حقوق الملكية {equity:,.0f} ج (إيداعات {cash:,.0f} + محقق {acct['realized']:+,.0f}) | "
+sb.caption(f"حقوق الملكية {equity:,.0f} ج (رأس مال أساسي {cash:,.0f} + صافي إيداعات/سحوبات {_cash_flow['net']:+,.0f} + محقق {acct['realized']:+,.0f}) | "
            f"مستثمر بالتكلفة شاملة الرسوم {invested:,.0f} ج | كاش {acct['cash']:,.0f} ج | احتياطي {reserve:,.0f} ج")
 if acct["over_invested"]: sb.warning("تكلفة المحفظة أكبر من رأس المال المدخل: الكاش الحر صفر ولن تُقترح صفقات جديدة.")
 elif acct["over_cap"]: sb.warning(f"الاستثمار تجاوز سقف {max_inv_pct:.0f}% من رأس المال: لن تُقترح صفقات جديدة.")
@@ -280,6 +346,7 @@ sb.markdown("---")
 sb.subheader("المزامنة السحابية (GitHub)")
 if _gh_cfg():
     sb.caption(st.session_state.get("gh_msg") or "مفعّلة")
+    sb.caption("تنبيه: المزامنة الحالية تشمل المحفظة والتوصيات والصفقات المباعة فقط؛ ملف الإعدادات ودفتر العمليات الجديد محفوظان محليًا ولا يُرفعان إلى GitHub في هذه النسخة.")
     _b1, _b2 = sb.columns(2)
     if _b1.button("سحب"):
         st.session_state.gh_msg = sync_down(force=True); st.rerun()
@@ -684,6 +751,12 @@ with st.container(border=True):
                     st.session_state[PK] = buy(POS, adv_pick.sym, int(_eq), float(_ep), NOW.date(), fees,
                                                adv_pick.stop, adv_pick.t1, adv_pick.t2)
                     _ok, _pm = persist("port")
+                    if _ok:
+                        st.session_state[TXK].append({"date": str(NOW.date()), "kind": "BUY", "amount": round(float(_ep) * int(_eq) * (1 + fees.buy_rate), 4), "sym": adv_pick.sym, "qty": int(_eq), "price": float(_ep), "description": "شراء مسجل من التوصية"})
+                        _tok, _tm = persist_transactions()
+                        if not _tok:
+                            st.session_state[TXK].pop()
+                            _pm = f"{_pm} | تنبيه: تعذر حفظ سجل العملية: {_tm}"
                     _warn = " ⚠️ سعر التنفيذ أعلى من حد الدخول، فالمخاطرة الفعلية أعلى من المحسوبة." if _ep > adv_pick.entry_limit else ""
                     st.session_state.adv_msg = (f"تم تسجيل {int(_eq)} سهم من {adv_pick.sym} بسعر {float(_ep):.2f} جنيه. " + _pm + _warn
                                                 if _ok else _pm)
@@ -694,8 +767,8 @@ with st.container(border=True):
     if adv_pick is not None and adv_pick.coupon_unchecked:
         st.caption("تعذر فحص أخبار الكوبون (مكتبة feedparser غير متاحة)، راجع إفصاحات الشركة قبل الشراء.")
     st.caption("رأي استرشادي مبني على قواعد النظام وليس نصيحة مالية. القرار والتنفيذ ليك.")
-t_tab, p_tab, c_tab, y_tab, h_tab, l_tab, n_tab = st.tabs(["التوصيات", "محفظتي", "الشارت",
-    "تحليل السهم عبر السنين (TradingView Style)", "سجل الأداء", "تعلّم البورصة", "حدود النظام"])
+t_tab, p_tab, c_tab, y_tab, h_tab, n_tab = st.tabs(["التوصيات", "محفظتي", "الشارت",
+                                                    "تحليل السهم عبر السنين (TradingView Style)", "سجل الأداء", "حدود النظام"])
 
 with t_tab:
     st.subheader("أفضل 5 للشراء")
@@ -832,7 +905,13 @@ with p_tab:
                 except ValueError: pass
             st.session_state[PK] = buy(POS, s_, int(q_), float(pr), dt, fees, st_, t1_, t2_)
             _ok, _m = persist("port")
-            if _ok: st.rerun()
+            if _ok:
+                st.session_state[TXK].append({"date": str(dt), "kind": "BUY", "amount": round(float(pr) * int(q_) * (1 + fees.buy_rate), 4), "sym": s_, "qty": int(q_), "price": float(pr), "description": "شراء يدوي"})
+                _tok, _tm = persist_transactions()
+                if not _tok:
+                    st.session_state[TXK].pop()
+                    st.warning(f"تم تحديث المحفظة لكن تعذر حفظ سجل العملية: {_tm}")
+                st.rerun()
             else: st.error(_m)
     if POS:
         with st.form("sell", clear_on_submit=True):
@@ -848,8 +927,49 @@ with p_tab:
                 else:
                     st.session_state[TK] = TRADES + [_tr]; _okt, _mt = persist("trades")
                     st.session_state[PK] = _newp; _okp, _mp = persist("port")
-                    if _okt and _okp: st.session_state.adv_msg = f"تم تسجيل بيع {_tr['qty']} من {_tr['sym']}: صافي {_tr['net_pnl']:+,.0f} ج"; st.rerun()
+                    if _okt and _okp:
+                        st.session_state[TXK].append({"date": str(sdt), "kind": "SELL", "amount": float(_tr["proceeds"]), "sym": _tr["sym"], "qty": int(_tr["qty"]), "price": float(_tr["price"]), "description": f"بيع؛ صافي الربح/الخسارة {_tr['net_pnl']:+,.2f} جنيه"})
+                        _tok, _tm = persist_transactions()
+                        if not _tok: st.session_state[TXK].pop()
+                        st.session_state.adv_msg = f"تم تسجيل بيع {_tr['qty']} من {_tr['sym']}: صافي {_tr['net_pnl']:+,.0f} ج" + (f" | تعذر حفظ سجل العمليات: {_tm}" if not _tok else "")
+                        st.rerun()
                     else: st.error(f"{_mt} {_mp} — لم يكتمل الحفظ. سجّل هذه الصفقة يدويًا: {json.dumps(_tr, ensure_ascii=False)}")
+    if MODE == "real" and st.session_state.get(f"blocked_{TXK}"):
+        st.warning("سجل العمليات الأصلي تالف؛ تم الاحتفاظ بنسخة جانبية، والحفظ متوقف لحمايته.")
+        if st.button("إنشاء دفتر عمليات جديد (بعد حفظ النسخة التالفة)"):
+            st.session_state[f"blocked_{TXK}"] = False
+            _ok_new, _msg_new = persist_transactions()
+            if _ok_new: st.rerun()
+            else: st.error(_msg_new)
+    st.markdown("#### الإيداعات والسحوبات")
+    st.caption(f"إجمالي الإيداعات: {_cash_flow['deposits']:,.2f} ج | إجمالي السحوبات: {_cash_flow['withdrawals']:,.2f} ج | صافي الحركة: {_cash_flow['net']:+,.2f} ج")
+    with st.form("cash_movement", clear_on_submit=True):
+        _ca, _cb, _cc = st.columns([1, 1, 2])
+        _kind_label = _ca.selectbox("نوع الحركة", ["إيداع", "سحب"])
+        _amount = _cb.number_input("المبلغ بالجنيه", min_value=0.01, value=1000.0, step=100.0)
+        _desc = _cc.text_input("ملاحظات (اختياري)")
+        if st.form_submit_button("تسجيل الحركة النقدية"):
+            _kind = "DEPOSIT" if _kind_label == "إيداع" else "WITHDRAWAL"
+            _available_cash = account_summary(capital_total, POS, TRADES, reserve, max_inv_pct)["cash"]
+            if _kind == "WITHDRAWAL" and _amount > _available_cash:
+                st.error(f"السحب أكبر من الكاش الحالي ({_available_cash:,.2f} ج). لا يمكن سحب قيمة مستثمرة في الأسهم.")
+            else:
+                try: _movement = make_cash_transaction(_kind, _amount, NOW.date(), _desc)
+                except ValueError as _e: st.error(str(_e))
+                else:
+                    st.session_state[TXK].append(_movement)
+                    _ok_tx, _msg_tx = persist_transactions()
+                    if _ok_tx: st.success("تم تسجيل الحركة النقدية."); st.rerun()
+                    else:
+                        st.session_state[TXK].pop()
+                        st.error(_msg_tx)
+    if st.session_state[TXK]:
+        with st.expander(f"دفتر العمليات الموحد ({len(st.session_state[TXK])})"):
+            _ledger_view = pd.DataFrame(st.session_state[TXK]).copy()
+            _ledger_view["نوع العملية"] = _ledger_view["kind"].map({"DEPOSIT": "إيداع", "WITHDRAWAL": "سحب", "BUY": "شراء", "SELL": "بيع"})
+            st.dataframe(_ledger_view.rename(columns={"date": "التاريخ", "amount": "القيمة بالجنيه", "sym": "السهم", "qty": "الكمية", "price": "السعر", "description": "البيان"}).drop(columns=["kind"], errors="ignore"), hide_index=True)
+    st.download_button("تنزيل دفتر العمليات الموحد", json.dumps(st.session_state[TXK], ensure_ascii=False, indent=2), "transactions.json")
+    st.download_button("تنزيل إعدادات الحساب", json.dumps(st.session_state[SETK], ensure_ascii=False, indent=2), "settings.json")
     rows, alerts, missing = [], [], []
     for it in POS:
         m = mkt_all[mkt_all.sym == it["sym"]]
@@ -1053,51 +1173,6 @@ with h_tab:
             if _rp: st.warning(" | ".join(_rp))
             if _ok: st.rerun()
             else: st.error(_m)
-
-with l_tab:
-    st.subheader("تعلّم البورصة خطوة بخطوة")
-    st.caption("محتوى تعليمي مبسّط وليس نصيحة مالية. التداول فيه مخاطرة حقيقية بخسارة رأس المال.")
-
-    st.markdown("### 1) افهم توصية اليوم بالأرقام")
-    _lp = adv_pick if adv_pick is not None else (f[f.qty > 0].iloc[0] if (not f.empty and (f.qty > 0).any()) else None)
-    if _lp is None:
-        st.info("لا توجد توصية بكمية قابلة للشراء الآن، وده في حد ذاته قرار: احتفظ بالكاش وانتظر. "
-                "التطبيق عمدًا مش بيطلّع فرصة كل يوم.")
-    else:
-        _q = int(_lp.qty)
-        _e = explain_pick(_q, float(_lp.entry_limit), float(_lp.stop), float(_lp.t1), float(_lp.t2), fees)
-        st.markdown(f"**{_lp.sym} - {_lp['name']}**: الكمية المقترحة {_q} سهم بسعر دخول لا يزيد عن {_lp.entry_limit:.2f} ج.")
-        c1x, c2x, c3x = st.columns(3)
-        c1x.metric("هتدفع (أقصى حد)", f"{_e['cost']:,.0f} ج")
-        c2x.metric("لو الوقف اتضرب", f"-{_e['loss_at_stop']:,.0f} ج")
-        c3x.metric("لو الخطة نجحت كاملة", f"+{_e['gain_plan']:,.0f} ج")
-        st.write(f"• الخسارة مقبولة لأنها محسوبة مسبقًا ({_e['loss_at_stop']:,.0f} ج شاملة الرسوم)، وبتساوي حوالي "
-                 f"{_e['loss_at_stop'] / max(equity, 1) * 100:.2f}% من رأس مالك.")
-        st.write(f"• لو السهم وصل الهدف الأول ({_lp.t1}) وبعت الكمية كلها، صافي ربحك حوالي {_e['gain_t1_all']:,.0f} ج.")
-        st.write(f"• الخطة الكاملة: بيع {_e['half']} سهم عند {_lp.t1} وبيع {_e['rest']} عند {_lp.t2}، "
-                 f"وارفع الوقف لسعر الدخول بعد الهدف الأول. الربح المتوقع لو الاتنين تحققوا: {_e['gain_plan']:,.0f} ج.")
-        st.write(f"• السعر اللي يغطي رسوم الشراء والبيع بس (نقطة التعادل): {_e['breakeven']:.2f} ج.")
-        st.write("• مش مضمون إنه يوصل للهدف. ممكن يضرب الوقف، وممكن يفتح بفجوة تحت الوقف فتخرج بخسارة أكبر. "
-                 "ده سبب وجود حدود المخاطرة.")
-
-    st.markdown("### 2) رحلة التعلّم المقترحة")
-    for _title, _steps in LEARNING_PATH:
-        with st.expander(_title):
-            for _s in _steps: st.write("• " + _s)
-
-    st.markdown("### 3) قاموس المصطلحات")
-    _cq1, _cq2 = st.columns([3, 2])
-    _q = _cq1.text_input("ابحث عن مصطلح", key="gl_q")
-    _cat = _cq2.selectbox("التصنيف", ["الكل"] + CATEGORIES, key="gl_cat")
-    _hits = search_terms(_q, _cat)
-    st.caption(f"{len(_hits)} مصطلح")
-    for _n, _c, _w, _t in _hits:
-        with st.expander(f"{_n}  |  {_c}"):
-            st.write(_w)
-            st.caption("نصيحة/مثال: " + _t)
-
-    st.markdown("### 4) أخطاء بتخسّر أغلب المبتدئين")
-    for _m in MISTAKES: st.write("• " + _m)
 
 with n_tab:
     st.markdown("""
