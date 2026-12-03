@@ -12,6 +12,7 @@ from core.data_quality import check_price_divergence, check_staleness, screen
 from core.costs import fees_from_pct
 from core.dates import next_td
 from core.evaluation import evaluate_rec_bars
+from core.learn import CATEGORIES, GLOSSARY, LEARNING_PATH, MISTAKES, explain_pick, search_terms
 from core.levels import compute_levels
 from core.portfolio import (account_summary, buy, cost_basis, parse_date, sell, unrealized_net,
                             validate_positions, validate_trades)
@@ -693,8 +694,8 @@ with st.container(border=True):
     if adv_pick is not None and adv_pick.coupon_unchecked:
         st.caption("تعذر فحص أخبار الكوبون (مكتبة feedparser غير متاحة)، راجع إفصاحات الشركة قبل الشراء.")
     st.caption("رأي استرشادي مبني على قواعد النظام وليس نصيحة مالية. القرار والتنفيذ ليك.")
-t_tab, p_tab, c_tab, y_tab, h_tab, n_tab = st.tabs(["التوصيات", "محفظتي", "الشارت",
-                                                    "تحليل السهم عبر السنين (TradingView Style)", "سجل الأداء", "حدود النظام"])
+t_tab, p_tab, c_tab, y_tab, h_tab, l_tab, n_tab = st.tabs(["التوصيات", "محفظتي", "الشارت",
+    "تحليل السهم عبر السنين (TradingView Style)", "سجل الأداء", "تعلّم البورصة", "حدود النظام"])
 
 with t_tab:
     st.subheader("أفضل 5 للشراء")
@@ -1052,6 +1053,51 @@ with h_tab:
             if _rp: st.warning(" | ".join(_rp))
             if _ok: st.rerun()
             else: st.error(_m)
+
+with l_tab:
+    st.subheader("تعلّم البورصة خطوة بخطوة")
+    st.caption("محتوى تعليمي مبسّط وليس نصيحة مالية. التداول فيه مخاطرة حقيقية بخسارة رأس المال.")
+
+    st.markdown("### 1) افهم توصية اليوم بالأرقام")
+    _lp = adv_pick if adv_pick is not None else (f[f.qty > 0].iloc[0] if (not f.empty and (f.qty > 0).any()) else None)
+    if _lp is None:
+        st.info("لا توجد توصية بكمية قابلة للشراء الآن، وده في حد ذاته قرار: احتفظ بالكاش وانتظر. "
+                "التطبيق عمدًا مش بيطلّع فرصة كل يوم.")
+    else:
+        _q = int(_lp.qty)
+        _e = explain_pick(_q, float(_lp.entry_limit), float(_lp.stop), float(_lp.t1), float(_lp.t2), fees)
+        st.markdown(f"**{_lp.sym} - {_lp['name']}**: الكمية المقترحة {_q} سهم بسعر دخول لا يزيد عن {_lp.entry_limit:.2f} ج.")
+        c1x, c2x, c3x = st.columns(3)
+        c1x.metric("هتدفع (أقصى حد)", f"{_e['cost']:,.0f} ج")
+        c2x.metric("لو الوقف اتضرب", f"-{_e['loss_at_stop']:,.0f} ج")
+        c3x.metric("لو الخطة نجحت كاملة", f"+{_e['gain_plan']:,.0f} ج")
+        st.write(f"• الخسارة مقبولة لأنها محسوبة مسبقًا ({_e['loss_at_stop']:,.0f} ج شاملة الرسوم)، وبتساوي حوالي "
+                 f"{_e['loss_at_stop'] / max(equity, 1) * 100:.2f}% من رأس مالك.")
+        st.write(f"• لو السهم وصل الهدف الأول ({_lp.t1}) وبعت الكمية كلها، صافي ربحك حوالي {_e['gain_t1_all']:,.0f} ج.")
+        st.write(f"• الخطة الكاملة: بيع {_e['half']} سهم عند {_lp.t1} وبيع {_e['rest']} عند {_lp.t2}، "
+                 f"وارفع الوقف لسعر الدخول بعد الهدف الأول. الربح المتوقع لو الاتنين تحققوا: {_e['gain_plan']:,.0f} ج.")
+        st.write(f"• السعر اللي يغطي رسوم الشراء والبيع بس (نقطة التعادل): {_e['breakeven']:.2f} ج.")
+        st.write("• مش مضمون إنه يوصل للهدف. ممكن يضرب الوقف، وممكن يفتح بفجوة تحت الوقف فتخرج بخسارة أكبر. "
+                 "ده سبب وجود حدود المخاطرة.")
+
+    st.markdown("### 2) رحلة التعلّم المقترحة")
+    for _title, _steps in LEARNING_PATH:
+        with st.expander(_title):
+            for _s in _steps: st.write("• " + _s)
+
+    st.markdown("### 3) قاموس المصطلحات")
+    _cq1, _cq2 = st.columns([3, 2])
+    _q = _cq1.text_input("ابحث عن مصطلح", key="gl_q")
+    _cat = _cq2.selectbox("التصنيف", ["الكل"] + CATEGORIES, key="gl_cat")
+    _hits = search_terms(_q, _cat)
+    st.caption(f"{len(_hits)} مصطلح")
+    for _n, _c, _w, _t in _hits:
+        with st.expander(f"{_n}  |  {_c}"):
+            st.write(_w)
+            st.caption("نصيحة/مثال: " + _t)
+
+    st.markdown("### 4) أخطاء بتخسّر أغلب المبتدئين")
+    for _m in MISTAKES: st.write("• " + _m)
 
 with n_tab:
     st.markdown("""
