@@ -1,8 +1,0 @@
-# بيانات المستخدم الحقيقية: لا ترفعها على مستودع عام
-portfolio.json
-recs_history.json
-recs.json
-trades.json
-backups/
-*.corrupt-*
-__pycache__/
